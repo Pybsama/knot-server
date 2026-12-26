@@ -224,9 +224,13 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
     };
     let tracked = TrackedRef::of(kind, &repo.branch);
 
+    // Without the tags git follows by itself: nobody reads them, and one the
+    // checkout cannot store fails the whole fetch, such as `v1/rc1` where the
+    // remote had a tag `v1` before (issue #97). A tracked tag has its refspec.
     let mut fetch = tokio::process::Command::new("git");
     fetch
-        .args(["fetch", "--progress", "origin", &tracked.refspec])
+        .args(["fetch", "--progress", "--no-tags", "origin"])
+        .arg(&tracked.refspec)
         .current_dir(local_path);
     git_process::run(&mut fetch, "git fetch", Some(TRANSFER_MAX_SILENCE)).await?;
 
@@ -892,6 +896,29 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// Issue #97: a tag nobody tracks does not fail a pull, not even one the
+    /// checkout cannot store because an old tag of the remote is in its way.
+    #[tokio::test]
+    async fn test_git_pull_ignores_the_tags_nobody_tracks() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        git(&work, &["push", "-q", "origin", "HEAD:refs/tags/v1"]);
+        let repo = create_test_repo_entry("r", bare_url, &dir.path().join("cloned"));
+        run_git_clone(&repo).await.unwrap();
+
+        git(&work, &["push", "-q", "origin", ":refs/tags/v1"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        let refspecs = ["HEAD:refs/heads/main", "HEAD:refs/tags/v1/rc1"];
+        git(&work, &["push", "-q", "origin", refspecs[0], refspecs[1]]);
+
+        run_git_pull(&repo).await.unwrap();
+        assert_eq!(
+            checkout_revision(&repo.local_path).await.unwrap(),
+            remote_revision(&repo).await.unwrap()
+        );
     }
 
     /// Issue #84: a branch that only matches as a pattern does not exist, for
