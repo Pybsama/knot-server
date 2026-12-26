@@ -1,4 +1,4 @@
-use crate::registry::Registry;
+use crate::registry::SharedRegistry;
 use knot::db::graph::GraphDb;
 use knot::db::vector::VectorDb;
 use knot::pipeline::embed::Embedder;
@@ -503,7 +503,7 @@ pub struct AppState {
     pub graph_db: Arc<GraphDb>,
     pub embedder: Option<Arc<Mutex<Embedder>>>,
     pub workspace_dir: String,
-    pub registry: Arc<Mutex<Registry>>,
+    pub registry: Arc<SharedRegistry>,
     pub job_tx: crate::jobs::JobSender,
     pub qdrant_url: String,
     pub qdrant_collection: String,

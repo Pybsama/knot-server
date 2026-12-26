@@ -152,6 +152,10 @@ Qdrant and Neo4j data. Irreversible: confirm with the user first. A job already
 running for it is not stopped: the node running it removes what it wrote once it
 ends. Wait for that before registering the same repository again.
 
+`503` means Neo4j or Qdrant is down, or failed halfway: the repository is still
+registered. Repeat the DELETE once `GET /api/health` answers `200`. Up to 0.27.0 it
+answered `200` and left the data of the store that was down.
+
 ## Diagnose a repository in `error`
 
 Read `last_error` first. Common causes:

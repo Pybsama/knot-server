@@ -21,9 +21,8 @@ use crate::registry::JobRequest;
     description = "List all registered Git repositories with their current status and metadata. Webhook secrets are never returned: `has_webhook_secret` tells whether one is configured. `last_full_rebuild_knot_version` is the knot version that last rebuilt a repository's index from scratch (a clean sync, or the clone after registration), null when unknown: use it to track which repositories still need the clean sync an upgrade note asks for. It records provenance only, not that the index is current.",
 )]
 pub async fn list_repos_handler(State(state): State<Arc<AppState>>) -> Response {
-    let mut registry = state.registry.lock().unwrap();
     let response = RepoListResponse {
-        repositories: registry.list().iter().map(RepoView::from).collect(),
+        repositories: state.registry.list().iter().map(RepoView::from).collect(),
     };
     (StatusCode::OK, Json(response)).into_response()
 }
@@ -45,9 +44,8 @@ pub async fn get_repo_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let mut registry = state.registry.lock().unwrap();
-    match registry.get(&id) {
-        Some(entry) => (StatusCode::OK, Json(RepoView::from(entry))).into_response(),
+    match state.registry.get(&id) {
+        Some(entry) => (StatusCode::OK, Json(RepoView::from(&entry))).into_response(),
         None => error_response(
             StatusCode::NOT_FOUND,
             format!("Repository '{}' not found", id),
@@ -239,8 +237,10 @@ fn validate_register_request(
     responses(
         (status = 200, description = "Repository deleted successfully", body = serde_json::Value),
         (status = 404, description = "Repository not found", body = ErrorResponse),
+        (status = 503, description = "Neo4j or Qdrant does not answer, or failed to delete the index: the repository is still registered, and the DELETE can be repeated", body = ErrorResponse),
     ),
     description = "Delete a repository and clean up its databases and local files. \
+        While Neo4j or Qdrant does not answer, nothing is deleted and the answer is 503. \
         When a job of the repository is running, on this node or another, the node running \
         it removes what the job wrote once it ends.",
 )]
@@ -249,47 +249,111 @@ pub async fn delete_repo_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    // Scope the (non-Send) registry guard so it is fully released before the
-    // `.await` below — otherwise the handler future is not `Send`/`Sync` and
-    // fails axum's `Handler` bound.
-    let removed = {
-        let mut registry = state.registry.lock().unwrap();
-        registry.remove(&id)
-    };
+    use tracing::Instrument as _;
+    // In a task of its own: a client that gives up waiting would otherwise
+    // cut it short, with the repository unregistered and its data left.
+    let delete = async move { delete_repo(&state, &id).await }.in_current_span();
+    match tokio::spawn(delete).await {
+        Ok(response) => response,
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The delete failed: {e}"),
+        ),
+    }
+}
 
-    match removed {
-        Ok(entry) => {
-            // Same cleanup the worker performs on a wipe, but for a full
-            // delete: databases + local directory + progress snapshot/tracker.
-            crate::cleanup::cleanup_repo_artifacts(
-                &state,
-                &id,
-                Some(&entry.url),
-                crate::cleanup::CleanupScope {
-                    databases: true,
-                    local_dir: true,
-                    progress: true,
-                },
-            )
-            .await;
-            remove_repo_lock_file(&state, &id);
-
-            tracing::info!("Deleted repository '{}'", id);
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({"message": "Repository deleted"})),
-            )
-                .into_response()
-        }
+/// Delete the repository `id`. It leaves the registry before its data goes:
+/// that is how a job running on any node learns that it must remove what it
+/// writes (issue #52). A DELETE whose data stays in a store must not answer
+/// `200`, nor leave nothing to repeat it on (issue #96): it does not start
+/// while a store is down, and puts the repository back if one fails since.
+async fn delete_repo(state: &Arc<AppState>, id: &str) -> Response {
+    if state.registry.get(id).is_none() {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("Repository '{id}' not found"),
+        );
+    }
+    if let Err(reason) = crate::handlers::health::stores_answer(state).await {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{reason}: nothing of '{id}' was deleted, repeat the DELETE later"),
+        );
+    }
+    let removed = state.registry.lock().unwrap().remove(id);
+    let entry = match removed {
+        Ok(entry) => entry,
         Err(e) => {
             let msg = e.to_string();
-            if msg.contains("not found") {
-                error_response(StatusCode::NOT_FOUND, msg)
+            let status = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
             } else {
-                error_response(StatusCode::INTERNAL_SERVER_ERROR, msg)
-            }
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return error_response(status, msg);
+        }
+    };
+    if !crate::cleanup::delete_repo_from_databases(state, id).await {
+        return restore_undeleted(state, entry);
+    }
+    finish_delete(state, &entry).await
+}
+
+/// Put back a repository some data of which could not be deleted, and say so.
+fn restore_undeleted(state: &AppState, entry: RepoEntry) -> Response {
+    let id = entry.id.clone();
+    let reason = "Part of its index could not be deleted (the server's log says why): \
+                  repeat the DELETE, or sync it to index it again";
+    let restored = state.registry.lock().unwrap().restore(entry, reason.into());
+    match restored {
+        Ok(true) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("'{id}' is still registered. {reason}"),
+        ),
+        Ok(false) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Part of the index of '{id}' could not be deleted, and it has been registered \
+                 again meanwhile: its new job replaces that index"
+            ),
+        ),
+        Err(e) => {
+            tracing::error!("Cannot register '{id}' again after its delete failed: {e:#}");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "Part of the index of '{id}' could not be deleted, and it is no longer \
+                     registered: register it again and delete it to remove that part ({e})"
+                ),
+            )
         }
     }
+}
+
+/// Remove what is left of a repository no longer registered, once the
+/// databases have nothing of it.
+async fn finish_delete(state: &Arc<AppState>, entry: &RepoEntry) -> Response {
+    let id = &entry.id;
+    crate::cleanup::cleanup_repo_artifacts(
+        state,
+        id,
+        Some(&entry.url),
+        crate::cleanup::CleanupScope {
+            databases: false,
+            local_dir: true,
+            progress: true,
+        },
+    )
+    .await;
+    crate::repo_gauges::global().forget(id);
+    remove_repo_lock_file(state, id);
+
+    tracing::info!("Deleted repository '{}'", id);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"message": "Repository deleted"})),
+    )
+        .into_response()
 }
 
 /// Remove the repository's lock file on delete. It lives outside the local
@@ -856,6 +920,42 @@ mod tests {
         assert_eq!(progress["repos"][0]["error"], reason);
     }
 
+    /// A delete once the databases have nothing of `id`: there are none here.
+    async fn delete_with_clean_stores(state: &Arc<AppState>, id: &str) -> Response {
+        let entry = state.registry.lock().unwrap().remove(id).unwrap();
+        finish_delete(state, &entry).await
+    }
+
+    /// Issue #96: while a store does not answer, a DELETE is refused, leaves
+    /// the repository as it was and can be repeated.
+    #[tokio::test]
+    async fn test_delete_during_an_outage_deletes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let state = create_test_state(&workspace).await;
+        let checkout = workspace.join("app").join("a.py");
+        std::fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+        std::fs::write(&checkout, b"keep").unwrap();
+        let entry = indexed_entry("app", "/src/app", "app");
+        let added = state.registry.lock().unwrap().add_or_replace(entry);
+        added.unwrap();
+
+        let delete = |id: &str| delete_repo_handler(State(state.clone()), Path(id.into()));
+        for _ in 0..2 {
+            let response = delete("app").await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let error = json_body(response).await["error"].to_string();
+            for store in ["Neo4j", "Qdrant"] {
+                assert!(error.contains(store), "{error}");
+            }
+        }
+        let entry = state.registry.get("app").unwrap();
+        assert_eq!(entry.status, crate::models::RepoStatus::Indexed);
+        assert!(entry.last_indexed.is_some());
+        assert!(checkout.exists());
+        assert_eq!(delete("ghost").await.status(), StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn test_delete_removes_tracker_from_state() {
         let dir = TempDir::new().unwrap();
@@ -895,7 +995,7 @@ mod tests {
             .unwrap()
             .insert("delete-test".into(), Arc::new(ProgressTracker::new()));
 
-        let response = delete_repo_handler(State(state.clone()), Path("delete-test".into())).await;
+        let response = delete_with_clean_stores(&state, "delete-test").await;
 
         assert_eq!(response.status(), StatusCode::OK);
 
@@ -943,7 +1043,7 @@ mod tests {
         drop(crate::locking::acquire_file_lock(&lock_path).unwrap());
         assert!(lock_path.exists());
 
-        let response = delete_repo_handler(State(state.clone()), Path("lock-test".into())).await;
+        let response = delete_with_clean_stores(&state, "lock-test").await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert!(
@@ -973,7 +1073,7 @@ mod tests {
         let lock_path = crate::locking::repo_lock_path(&workspace, "running");
         let held = crate::locking::acquire_file_lock(&lock_path).unwrap();
 
-        let response = delete_repo_handler(State(state.clone()), Path("running".into())).await;
+        let response = delete_with_clean_stores(&state, "running").await;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert!(state.registry.lock().unwrap().get("running").is_none());
@@ -1005,7 +1105,7 @@ mod tests {
                 .unwrap()
                 .add_or_replace(indexed_entry(id, "/src/app", &local_path))
                 .unwrap();
-            let response = delete_repo_handler(State(state.clone()), Path(id.into())).await;
+            let response = delete_with_clean_stores(&state, id).await;
             assert_eq!(response.status(), StatusCode::OK, "{id}");
         }
         assert!(state.registry.lock().unwrap().list().is_empty());
@@ -1032,7 +1132,7 @@ mod tests {
             .add_or_replace(indexed_entry("insrc", &url, &url))
             .unwrap();
 
-        let response = delete_repo_handler(State(state.clone()), Path("insrc".into())).await;
+        let response = delete_with_clean_stores(&state, "insrc").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(state.registry.lock().unwrap().list().is_empty());
         assert!(source.join("a.py").exists());

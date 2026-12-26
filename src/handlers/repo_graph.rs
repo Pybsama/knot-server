@@ -14,6 +14,7 @@ use crate::handlers::models::{
     ErrorResponse, GraphEdgeResponse, HandlerError, RepoGraphNode, RepoGraphParams,
     RepoGraphResponse, RepoRelation, error_response,
 };
+use crate::handlers::scope::registered_ids;
 use crate::models::AppState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -177,21 +178,14 @@ pub async fn repo_graph_handler(
     Query(params): Query<RepoGraphParams>,
 ) -> Result<Response, HandlerError> {
     // 1. Verify repository exists in registry
-    let registered_ids = {
-        let mut registry = state.registry.lock().unwrap();
-        if registry.get(&id).is_none() {
-            return Err(error_response(
-                StatusCode::NOT_FOUND,
-                format!("Repository '{}' not found", id),
-            )
-            .into());
-        }
-        registry
-            .list()
-            .iter()
-            .map(|r| r.id.clone())
-            .collect::<HashSet<_>>()
-    };
+    let registered_ids: HashSet<String> = registered_ids(&state).into_iter().collect();
+    if !registered_ids.contains(&id) {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            format!("Repository '{}' not found", id),
+        )
+        .into());
+    }
 
     // 2. Parse and clamp params
     let depth = clamp_repo_depth(params.depth);

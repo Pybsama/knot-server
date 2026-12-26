@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, SystemTime};
 
-use crate::locking::acquire_file_lock_waiting;
+use crate::locking::{acquire_file_lock_waiting, wait_off_runtime};
 use crate::models::{JobKind, RegistryData, RepoEntry, RepoStatus, VectorLocation};
 
 /// What a job request did to a repository (see [`Registry::request_job`]).
@@ -102,11 +103,96 @@ pub const REGISTRY_FILE: &str = "repos.json";
 pub const REGISTRY_LOCK_FILE: &str = "repos.json.lock";
 pub const REGISTRY_TEMP_FILE: &str = "repos.json.tmp";
 
-pub struct Registry {
+/// The modification time and the size of a file. Any other one, an older one
+/// included, means another write: the clock of a shared workspace's file
+/// server is not this node's.
+type FileStamp = (SystemTime, u64);
+
+/// The repositories as last read from the registry file, or written to it.
+#[derive(Clone)]
+struct Cache {
     data: RegistryData,
+    /// The file they were read from, or written to.
+    seen: Option<FileStamp>,
+}
+
+impl Cache {
+    fn reload_if_stale(&mut self, json_path: &Path) {
+        let Some(stamp) = file_stamp(json_path) else {
+            return;
+        };
+        if self.seen != Some(stamp)
+            && let Ok(content) = fs::read_to_string(json_path)
+            && let Ok(parsed) = serde_json::from_str::<RegistryData>(&content)
+        {
+            self.data = parsed;
+            self.seen = Some(stamp);
+        }
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// The registry as the server's tasks share it. A write holds the writer for
+/// as long as it waits for another node's (up to [`LOCK_TIMEOUT`]); whoever
+/// only reads has a copy of its own, and answers meanwhile (issue #98).
+pub struct SharedRegistry {
+    writer: Mutex<Registry>,
+    json_path: PathBuf,
+    published: Arc<Mutex<Cache>>,
+}
+
+impl SharedRegistry {
+    pub fn new(registry: Registry) -> Self {
+        Self {
+            json_path: registry.json_path.clone(),
+            published: Arc::clone(&registry.published),
+            writer: Mutex::new(registry),
+        }
+    }
+
+    /// The registry to write it, or to read it together with something else
+    /// that changes under its lock, such as the job queue.
+    pub fn lock(&self) -> LockResult<MutexGuard<'_, Registry>> {
+        match self.writer.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(e)) => Err(e),
+            Err(TryLockError::WouldBlock) => wait_off_runtime(|| self.writer.lock()),
+        }
+    }
+
+    /// The repository `id`, without waiting for a write.
+    pub fn get(&self, id: &str) -> Option<RepoEntry> {
+        let cache = self.read();
+        cache.data.repositories.iter().find(|r| r.id == id).cloned()
+    }
+
+    /// Every repository, without waiting for a write.
+    pub fn list(&self) -> Vec<RepoEntry> {
+        self.read().data.repositories.clone()
+    }
+
+    fn read(&self) -> MutexGuard<'_, Cache> {
+        let mut cache = lock_cache(&self.published);
+        cache.reload_if_stale(&self.json_path);
+        cache
+    }
+}
+
+/// A cache is replaced whole, so one a panic left locked is as good.
+fn lock_cache(cache: &Mutex<Cache>) -> MutexGuard<'_, Cache> {
+    cache.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub struct Registry {
+    cache: Cache,
     json_path: PathBuf,
     lock_path: PathBuf,
-    last_load: SystemTime,
+    /// What [`SharedRegistry`] reads: the cache as of the last write.
+    published: Arc<Mutex<Cache>>,
 }
 
 impl Registry {
@@ -118,6 +204,7 @@ impl Registry {
 
         let _lock = acquire_file_lock_waiting(&lock_path, LOCK_TIMEOUT)?;
 
+        let seen = file_stamp(&json_path);
         let data = if json_path.exists() {
             let content = fs::read_to_string(&json_path)?;
             if content.trim().is_empty() {
@@ -135,11 +222,12 @@ impl Registry {
             }
         };
 
+        let cache = Cache { data, seen };
         Ok(Self {
-            data,
+            published: Arc::new(Mutex::new(cache.clone())),
+            cache,
             json_path,
             lock_path,
-            last_load: SystemTime::now(),
         })
     }
 
@@ -165,44 +253,27 @@ impl Registry {
                  restored or deleted",
                 self.json_path.display()
             );
-            self.data = serde_json::from_str(&content).map_err(|e| {
+            self.cache.data = serde_json::from_str(&content).map_err(|e| {
                 anyhow::anyhow!(
                     "the registry {} cannot be parsed ({e}); refusing to write it \
                      until it is restored or deleted",
                     self.json_path.display()
                 )
             })?;
-            self.last_load = SystemTime::now();
         }
+        // Until the write succeeds, what is in memory is not what is on disk.
+        self.cache.seen = None;
 
-        let res = f(&mut self.data)?;
+        let res = f(&mut self.cache.data)?;
 
-        let json = serde_json::to_string_pretty(&self.data)?;
+        let json = serde_json::to_string_pretty(&self.cache.data)?;
         let temp_path = self.json_path.with_file_name(REGISTRY_TEMP_FILE);
         crate::fs_utils::write_file_atomically_with_temp(&self.json_path, &temp_path, &json)?;
+        // Under the file lock still, so that no other node's write is taken
+        // for this one.
+        self.cache.seen = file_stamp(&self.json_path);
+        *lock_cache(&self.published) = self.cache.clone();
         Ok(res)
-    }
-
-    fn reload_if_stale(&mut self) -> anyhow::Result<()> {
-        if !self.json_path.exists() {
-            return Ok(());
-        }
-        let mtime = match fs::metadata(&self.json_path) {
-            Ok(m) => m.modified().ok(),
-            Err(_) => None,
-        };
-        let stale = match mtime {
-            Some(t) => t > self.last_load,
-            None => fs::metadata(&self.json_path).map(|m| m.len()).unwrap_or(0) != 0,
-        };
-        if stale
-            && let Ok(content) = fs::read_to_string(&self.json_path)
-            && let Ok(parsed) = serde_json::from_str::<RegistryData>(&content)
-        {
-            self.data = parsed;
-            self.last_load = SystemTime::now();
-        }
-        Ok(())
     }
 
     /// Atomically add `entry` or replace an existing one with the same id.
@@ -238,6 +309,33 @@ impl Registry {
         })
     }
 
+    /// Put back `entry`, whose repository was deleted but for data a store
+    /// kept, so that it can be deleted again (issue #96). What it says of an
+    /// index no longer holds: the next job, if there is one, rebuilds it from
+    /// every file. Returns whether it is back: a repository registered under
+    /// the same id meanwhile stays, its `Clone` replaces that data.
+    pub fn restore(&mut self, entry: RepoEntry, error: String) -> anyhow::Result<bool> {
+        self.mutate(|data| {
+            if data.repositories.iter().any(|r| r.id == entry.id) {
+                return Ok(false);
+            }
+            data.repositories.push(RepoEntry {
+                status: RepoStatus::Error,
+                last_error: Some(error),
+                last_indexed: None,
+                queued_job: None,
+                pending_job: None,
+                clean_generation: Some(entry.clean_generation.map_or(1, |g| g + 1)),
+                last_full_rebuild_knot_version: None,
+                source_revision: None,
+                keep_index: false,
+                vectors_seen_in: None,
+                ..entry
+            });
+            Ok(true)
+        })
+    }
+
     /// Whether `id` is registered, read from the registry file itself rather
     /// than from the cache, which an mtime may keep stale. Unlike the other
     /// readers, a missing, empty or unparseable file is an error, not an
@@ -255,13 +353,13 @@ impl Registry {
     }
 
     pub fn get(&mut self, id: &str) -> Option<&RepoEntry> {
-        let _ = self.reload_if_stale();
-        self.data.repositories.iter().find(|r| r.id == id)
+        self.cache.reload_if_stale(&self.json_path);
+        self.cache.data.repositories.iter().find(|r| r.id == id)
     }
 
     pub fn list(&mut self) -> &[RepoEntry] {
-        let _ = self.reload_if_stale();
-        &self.data.repositories
+        self.cache.reload_if_stale(&self.json_path);
+        &self.cache.data.repositories
     }
 
     /// Apply `f` to the entry with `id` as one atomic registry mutation.
@@ -589,6 +687,58 @@ mod tests {
         (dir, registry)
     }
 
+    /// Issue #98: while a write waits for another node's lock, whoever reads
+    /// gets what this node already knows, on a runtime of one thread too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_a_write_waiting_for_another_node_holds_up_no_reader() {
+        let (dir, registry) = registry_with(RepoStatus::Indexed);
+        let shared = Arc::new(SharedRegistry::new(registry));
+        let peer = acquire_file_lock(&dir.path().join(REGISTRY_LOCK_FILE)).unwrap();
+        // The second waits for the first, on this node.
+        let writes = [(); 2].map(|()| {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let mut registry = shared.lock().unwrap();
+                registry.request_job("r1", JobKind::Pull).unwrap();
+            })
+        });
+        let reader = Arc::clone(&shared);
+        let read = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (reader.get("r1").unwrap().status, reader.list().len())
+        });
+        let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+        assert_eq!(read.unwrap().unwrap(), (RepoStatus::Indexed, 1));
+        assert!(writes.iter().all(|write| !write.is_finished()));
+
+        drop(peer);
+        for write in writes {
+            write.await.unwrap();
+        }
+        assert_eq!(shared.get("r1").unwrap().status, RepoStatus::Queued);
+    }
+
+    /// A reader sees this node's writes and those of the others, whatever the
+    /// clock that dates them.
+    #[test]
+    fn test_a_reader_sees_every_write() {
+        let (dir, registry) = registry_with(RepoStatus::Indexed);
+        let shared = SharedRegistry::new(registry);
+        shared.lock().unwrap().remove("r1").unwrap();
+        assert!(shared.get("r1").is_none());
+
+        let mut other = Registry::load_or_create(dir.path()).unwrap();
+        other.add_or_replace(make_entry("r2", "u", "/r2")).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(dir.path().join(REGISTRY_FILE))
+            .unwrap();
+        let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        file.set_modified(an_hour_ago).unwrap();
+        assert!(shared.get("r2").is_some());
+        assert!(shared.lock().unwrap().get("r2").is_some());
+    }
+
     #[test]
     fn test_request_job_on_idle_repo_queues_it() {
         for status in [RepoStatus::Indexed, RepoStatus::Error, RepoStatus::Pending] {
@@ -622,6 +772,31 @@ mod tests {
         }
         fs::remove_file(&path).unwrap();
         assert!(registry.is_registered("r1").is_err(), "missing file");
+    }
+
+    /// Issue #96: a repository whose delete left data in a store is back,
+    /// its registration kept, and claims no index. One registered meanwhile
+    /// is not replaced.
+    #[test]
+    fn test_restore_puts_a_half_deleted_repository_back() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        registry.update_last_indexed("r1").unwrap();
+        let mut entry = registry.remove("r1").unwrap();
+        entry.webhook_secret = Some("s".into());
+        assert!(registry.restore(entry.clone(), "why".into()).unwrap());
+        let back = registry.get("r1").unwrap().clone();
+        assert_eq!(back.status, RepoStatus::Error);
+        assert_eq!(back.last_error.as_deref(), Some("why"));
+        assert_eq!(back.last_indexed, None);
+        assert_eq!(back.clean_generation, Some(1));
+        assert_eq!(
+            (&back.url, &back.webhook_secret),
+            (&entry.url, &entry.webhook_secret)
+        );
+
+        assert!(!registry.restore(entry, "again".into()).unwrap());
+        let kept = registry.get("r1").unwrap();
+        assert_eq!(kept.last_error.as_deref(), Some("why"));
     }
 
     /// Issue #82: the kind of the queued job is recorded until the claim,

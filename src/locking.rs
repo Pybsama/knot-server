@@ -62,24 +62,49 @@ pub fn acquire_file_lock_waiting(lock_path: &Path, timeout: Duration) -> anyhow:
         fs::create_dir_all(parent)?;
     }
     let file = File::create(lock_path)?;
+    if !try_lock(&file)? && !wait_off_runtime(|| poll_lock(&file, timeout))? {
+        anyhow::bail!(
+            "{} is still locked by another process after {timeout:?}",
+            lock_path.display()
+        );
+    }
+    Ok(FileLock::new(file))
+}
+
+/// Try to lock `file` until it is locked or `timeout` has passed. Returns
+/// whether it is.
+fn poll_lock(file: &File, timeout: Duration) -> std::io::Result<bool> {
     let deadline = Instant::now() + timeout;
     let mut delay = Duration::from_millis(1);
-    loop {
-        match file.try_lock_exclusive() {
-            Ok(()) => return Ok(FileLock::new(file)),
-            Err(e) if !is_contended(&e) => return Err(e.into()),
-            Err(_) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    anyhow::bail!(
-                        "{} is still locked by another process after {timeout:?}",
-                        lock_path.display()
-                    );
-                }
-                std::thread::sleep(delay.min(deadline - now));
-                delay = (delay * 2).min(WAIT_MAX_DELAY);
-            }
+    while !try_lock(file)? {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
         }
+        std::thread::sleep(delay.min(deadline - now));
+        delay = (delay * 2).min(WAIT_MAX_DELAY);
+    }
+    Ok(true)
+}
+
+/// Lock `file` unless another holder has it. Returns whether it is locked.
+fn try_lock(file: &File) -> std::io::Result<bool> {
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(true),
+        Err(e) if is_contended(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Run `wait`, which blocks its thread, without holding up the other tasks of
+/// the runtime: on a node with one CPU, a request waiting for another node's
+/// lock kept every other one from being answered (issue #98).
+pub fn wait_off_runtime<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
+        // No runtime, or the tests' own, which has no other thread.
+        _ => wait(),
     }
 }
 

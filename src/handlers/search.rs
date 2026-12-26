@@ -85,8 +85,7 @@ fn empty_callers_response(entity_name: &str) -> Response {
 /// stores, e.g. written by a job that ran on after a DELETE; per-repo queries
 /// skip them, as the cross-repo routes do (issue #68).
 fn unregistered_repo_error(state: &AppState, id: &str) -> Option<Response> {
-    let mut registry = state.registry.lock().unwrap();
-    registry.get(id).is_none().then(|| {
+    state.registry.get(id).is_none().then(|| {
         error_response(
             StatusCode::NOT_FOUND,
             format!("Repository '{}' not found", id),

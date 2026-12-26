@@ -115,10 +115,7 @@ impl VectorCheck {
         )
     )]
     async fn run(&mut self, state: &Arc<AppState>) {
-        let repos = {
-            let mut registry = state.registry.lock().unwrap();
-            registry.list().to_vec()
-        };
+        let repos = state.registry.list();
         self.logged
             .retain(|id, _| repos.iter().any(|repo| &repo.id == id));
         let workspace = Path::new(&state.workspace_dir);
@@ -269,7 +266,7 @@ fn has_job(state: &AppState, repo_id: &str) -> bool {
 
 /// Whether `repo`, read again, is still idle with the index it had.
 fn is_unchanged(state: &AppState, repo: &RepoEntry) -> bool {
-    let entry = state.registry.lock().unwrap().get(&repo.id).cloned();
+    let entry = state.registry.get(&repo.id);
     entry.is_some_and(|entry| {
         entry.has_index_of(repo) && is_idle(&entry, Path::new(&state.workspace_dir))
     })

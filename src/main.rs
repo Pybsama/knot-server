@@ -13,6 +13,7 @@ mod metrics;
 mod models;
 mod progress_store;
 mod registry;
+mod repo_gauges;
 mod scheduler;
 mod startup_guard;
 mod telemetry;
@@ -135,7 +136,7 @@ async fn main() -> anyhow::Result<()> {
         graph_db: Arc::new(graph_db),
         embedder: Some(Arc::new(Mutex::new(embedder))),
         workspace_dir: cfg.workspace_dir.clone(),
-        registry: Arc::new(Mutex::new(registry)),
+        registry: Arc::new(registry::SharedRegistry::new(registry)),
         job_tx: job_tx.clone(),
         qdrant_url: cfg.qdrant_url.clone(),
         qdrant_collection: qdrant_collection.clone(),

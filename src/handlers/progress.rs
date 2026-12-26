@@ -123,11 +123,7 @@ pub async fn progress_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Response {
-    let repo = {
-        let mut registry = state.registry.lock().unwrap();
-        registry.get(&id).cloned()
-    };
-    let Some(repo) = repo else {
+    let Some(repo) = state.registry.get(&id) else {
         return error_response(
             StatusCode::NOT_FOUND,
             format!("Repository '{}' not found", id),
@@ -183,10 +179,7 @@ fn raw_repo_progress(state: &AppState, repo: &crate::models::RepoEntry) -> Progr
     description = "Get live indexing progress for all registered repositories.",
 )]
 pub async fn batch_progress_handler(State(state): State<Arc<AppState>>) -> Response {
-    let repos: Vec<crate::models::RepoEntry> = {
-        let mut registry = state.registry.lock().unwrap();
-        registry.list().to_vec()
-    };
+    let repos = state.registry.list();
 
     let results: Vec<ProgressResponse> = repos
         .iter()

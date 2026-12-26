@@ -129,8 +129,7 @@ pub fn clamp_max_targets(requested: Option<usize>) -> usize {
 
 /// The ids of the registered repositories.
 pub(crate) fn registered_ids(state: &AppState) -> Vec<String> {
-    let mut registry = state.registry.lock().unwrap();
-    registry.list().iter().map(|r| r.id.clone()).collect()
+    state.registry.list().into_iter().map(|r| r.id).collect()
 }
 
 /// Snapshot the registry ids and resolve the scope. On failure, returns the

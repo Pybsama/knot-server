@@ -1,18 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use knot::db::graph::{DeleteExt, GraphDb};
-use knot::db::vector::{VectorDb, VectorDeleteExt};
+use knot::db::graph::DeleteExt;
+use knot::db::vector::VectorDeleteExt;
 
 use crate::models::AppState;
 
 /// Delete all data for a repository from both Neo4j and Qdrant. Every step
-/// runs, whatever the others do; returns whether all of them succeeded.
-pub async fn delete_repo_from_databases(
-    repo_id: &str,
-    graph_db: &Arc<GraphDb>,
-    vector_db: &Arc<VectorDb>,
-) -> bool {
+/// runs, whatever the others do; returns whether all of them succeeded. A
+/// Qdrant without the server's collection has nothing of it to delete.
+pub async fn delete_repo_from_databases(state: &AppState, repo_id: &str) -> bool {
+    let AppState {
+        graph_db,
+        vector_db,
+        ..
+    } = state;
     let mut deleted = true;
     if let Err(e) = graph_db.delete_by_repo(repo_id).await {
         tracing::error!("Failed to delete Neo4j entities for '{}': {e}", repo_id);
@@ -25,7 +27,9 @@ pub async fn delete_repo_from_databases(
         );
         deleted = false;
     }
-    if let Err(e) = vector_db.delete_by_repo(repo_id).await {
+    if let Err(e) = vector_db.delete_by_repo(repo_id).await
+        && crate::handlers::health::qdrant_collection(state).await != Ok(false)
+    {
         tracing::error!("Failed to delete Qdrant vectors for '{}': {e}", repo_id);
         deleted = false;
     }
@@ -41,7 +45,8 @@ pub async fn delete_repo_from_databases(
 /// - the worker error-path wipes `progress` always and `databases`/`local_dir`
 ///   only for repos that never indexed successfully (see
 ///   [`crate::worker::should_wipe_on_failure`]),
-/// - `delete_repo_handler` wipes everything.
+/// - `delete_repo_handler` wipes `local_dir` + `progress`, once it has deleted
+///   the databases' data itself.
 #[derive(Debug, Clone, Copy)]
 pub struct CleanupScope {
     pub databases: bool,
@@ -77,7 +82,7 @@ pub async fn cleanup_repo_artifacts(
 ) -> bool {
     let mut wiped = true;
     if scope.databases {
-        wiped &= delete_repo_from_databases(repo_id, &state.graph_db, &state.vector_db).await;
+        wiped &= delete_repo_from_databases(state, repo_id).await;
     }
 
     if scope.local_dir {

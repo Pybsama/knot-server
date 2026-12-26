@@ -128,10 +128,7 @@ pub async fn stuck_repo_loop(state: Arc<AppState>, check_interval_secs: u64) {
 /// instant between a worker's claim and its lock. `suspects` carries the repos
 /// seen on the previous pass. Returns the number of repos re-enqueued.
 pub(crate) fn heal_stuck_repos(state: &Arc<AppState>, suspects: &mut HashSet<String>) -> usize {
-    let repos = {
-        let mut registry = state.registry.lock().unwrap();
-        registry.list().to_vec()
-    };
+    let repos = state.registry.list();
 
     let mut seen_now = HashSet::new();
     let mut healed = 0;
@@ -335,10 +332,7 @@ fn run_scheduler_iteration(
 ) {
     tracing::info!("Scheduler: checking repositories for stale locks and overdue indexing");
 
-    let repos = {
-        let mut registry = state.registry.lock().unwrap();
-        registry.list().to_vec()
-    };
+    let repos = state.registry.list();
 
     let mut jobs_enqueued: u64 = 0;
     let mut stale_locks_recovered: u64 = 0;

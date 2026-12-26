@@ -73,23 +73,14 @@ pub async fn webhook_handler(
     request: Request,
 ) -> Response {
     // Check repo exists and get its webhook secret and tracked branch
-    let (webhook_secret, repo) = {
-        let mut registry = state.registry.lock().unwrap();
-        match registry.get(&id) {
-            Some(entry) => (
-                entry.configured_webhook_secret().map(str::to_owned),
-                entry.clone(),
-            ),
-            None => {
-                return error_response(
-                    StatusCode::NOT_FOUND,
-                    format!("Repository '{}' not found", id),
-                );
-            }
-        }
+    let Some(repo) = state.registry.get(&id) else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("Repository '{}' not found", id),
+        );
     };
 
-    let Some(secret) = webhook_secret else {
+    let Some(secret) = repo.configured_webhook_secret().map(str::to_owned) else {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "Webhook secret not configured for this repository",

@@ -50,10 +50,7 @@ pub(crate) async fn run_change_check(
     state: &Arc<AppState>,
     unreadable: &mut HashSet<String>,
 ) -> u64 {
-    let repos = {
-        let mut registry = state.registry.lock().unwrap();
-        registry.list().to_vec()
-    };
+    let repos = state.registry.list();
     let workspace = Path::new(&state.workspace_dir);
     let idle: Vec<RepoEntry> = repos
         .into_iter()
@@ -128,7 +125,7 @@ async fn recorded_revision(repo: &RepoEntry) -> Option<String> {
 /// Whether `id` is still idle and not yet at `current`, read again from the
 /// registry: a job may have ended, or started, while the sources were read.
 fn still_changed(state: &AppState, id: &str, current: &str, workspace: &Path) -> bool {
-    let entry = state.registry.lock().unwrap().get(id).cloned();
+    let entry = state.registry.get(id);
     entry.is_some_and(|entry| {
         entry.source_revision.as_deref() != Some(current) && is_idle(&entry, workspace)
     })

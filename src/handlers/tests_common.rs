@@ -31,7 +31,7 @@ pub(crate) async fn create_test_state_with_capacity(
             graph_db: Arc::new(graph_db),
             embedder: None,
             workspace_dir: workspace.to_string_lossy().into(),
-            registry: Arc::new(Mutex::new(registry)),
+            registry: Arc::new(crate::registry::SharedRegistry::new(registry)),
             job_tx,
             qdrant_url: "http://localhost:9999".into(),
             qdrant_collection: "knot_entities".into(),

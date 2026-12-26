@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [Unreleased]
+
+### Fixed
+- **`/metrics` kept the gauges of a deleted repository** ([#95](https://github.com/raultov/knot-server/issues/95)), so the age of its last index grew for ever in Grafana. They go with the repository, on every node.
+- **A DELETE during a Neo4j or Qdrant outage answered `200`, left the index there and could not be repeated** ([#96](https://github.com/raultov/knot-server/issues/96)). It now answers `503` and deletes nothing. If a store fails halfway, the repository stays registered, in `error`, and the DELETE can be repeated. A client that hangs up no longer cuts a delete short.
+- **Every sync of a repository failed once its remote had replaced a tag with one below it** (`v1` with `v1/rc1`, [#97](https://github.com/raultov/knot-server/issues/97)). A sync now fetches the tracked branch or tag only.
+- **`GET /api/health`, `/metrics` and the other reads waited up to 10 s for another node's write to the registry** ([#98](https://github.com/raultov/knot-server/issues/98)), once this node had a write waiting for it. They now answer from what the node already knows, also on a node with one CPU.
+
 ## [0.27.0] - 2026-12-25
 
 ### Changed

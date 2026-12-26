@@ -1002,7 +1002,7 @@ fn spawn_progress_persister(
         while !cancel.load(Ordering::Relaxed) {
             let snap = tracker.snapshot();
             let stage = crate::progress_store::format_stage(snap.stage);
-            crate::metrics::set_indexing_progress(&repo_id, &stage, &snap);
+            crate::repo_gauges::global().set_progress(&repo_id, &stage, &snap);
             let signature = format!(
                 "{:?}|{:.3}|{}|{}|{}|{}|{}|{}|{}",
                 snap.stage,
@@ -1036,7 +1036,7 @@ fn spawn_progress_persister(
         // tick would otherwise never show.
         let snap = tracker.snapshot();
         let stage = crate::progress_store::format_stage(snap.stage);
-        crate::metrics::set_indexing_progress(&repo_id, &stage, &snap);
+        crate::repo_gauges::global().set_progress(&repo_id, &stage, &snap);
     }))
 }
 

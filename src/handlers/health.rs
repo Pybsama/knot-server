@@ -45,8 +45,7 @@ pub async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 fn server_stats(state: &AppState) -> serde_json::Value {
-    let mut registry = state.registry.lock().unwrap();
-    let repos = registry.list();
+    let repos = state.registry.list();
     let count =
         |status: crate::models::RepoStatus| repos.iter().filter(|r| r.status == status).count();
     serde_json::json!({
@@ -91,6 +90,21 @@ fn record_probe(
     }
 }
 
+/// Whether both stores answer, or the reasons why not, for a request that must
+/// not begin without them. A missing collection is an answer.
+pub(crate) async fn stores_answer(state: &AppState) -> Result<(), String> {
+    let (neo4j, qdrant) = tokio::join!(probe_neo4j(state), qdrant_collection(state));
+    let reasons: Vec<String> = [("Neo4j", neo4j.err()), ("Qdrant", qdrant.err())]
+        .into_iter()
+        .filter_map(|(store, reason)| Some(format!("{store} does not answer ({})", reason?)))
+        .collect();
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons.join(", "))
+    }
+}
+
 /// Whether Neo4j answers a query on the server's own connection pool, the
 /// one search and the worker use. The query looks up a `:Repository` node by
 /// its unique name, one no repository has: the cheapest query knot's API
@@ -106,14 +120,22 @@ async fn probe_neo4j(state: &AppState) -> Result<(), String> {
 
 /// Whether Qdrant answers and holds the server's collection.
 async fn probe_qdrant(state: &AppState) -> Result<(), String> {
+    if qdrant_collection(state).await? {
+        return Ok(());
+    }
+    Err(format!(
+        "collection '{}' is missing, or has no single vector size",
+        state.qdrant_collection
+    ))
+}
+
+/// Whether Qdrant holds the server's collection, or why it does not say.
+pub(crate) async fn qdrant_collection(state: &AppState) -> Result<bool, String> {
     let probe = knot::db::vector::probe_collection_dim(&state.qdrant_url, &state.qdrant_collection);
     match tokio::time::timeout(STORE_PROBE_TIMEOUT, probe).await {
-        Ok(Ok(Some(_))) => Ok(()),
-        Ok(Ok(None)) => Err(format!(
-            "collection '{}' is missing, or has no single vector size",
-            state.qdrant_collection
-        )),
-        Ok(Err(e)) => Err(format!("{e:#}")),
+        Ok(result) => result
+            .map(|dim| dim.is_some())
+            .map_err(|e| format!("{e:#}")),
         Err(_) => Err(no_answer()),
     }
 }

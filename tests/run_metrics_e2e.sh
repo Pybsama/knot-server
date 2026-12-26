@@ -200,6 +200,28 @@ fi
 
 rm -f "$TMP/metrics_a.txt"
 
+# ── Test E: the gauges of a repository go with it (issue #95) ──
+echo -e "\n${CYAN}Test E: A deleted repository leaves no gauge${NC}"
+mkdir -p "$TMP/gauged"
+printf 'def gauged_fn():\n    return 1\n' > "$TMP/gauged/a.py"
+curl -sf -X POST -H 'Content-Type: application/json' -d "{\"url\": \"$TMP/gauged\"}" "$BASE_URL/api/repos" >/dev/null
+for _ in $(seq 1 60); do
+    [ "$(curl -sf "$BASE_URL/api/repos/gauged" | jq -r .status)" = "indexed" ] && break
+    sleep 1
+done
+
+# The gauges of the repository, by name.
+repo_gauges() {
+    curl -sf "$BASE_URL/metrics" | grep '^knot_indexing_' | grep -v '_jobs_total' |
+        sed -n 's/^\([a-z_]*\){repo_id="gauged".*/\1/p' | sort -u
+}
+COUNT=$(repo_gauges | wc -l)
+if [ "$COUNT" -eq 9 ]; then pass "an indexed repository has its 9 gauges"; else fail "expected 9 gauges, got $COUNT"; fi
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE_URL/api/repos/gauged")
+if [ "$CODE" = "200" ]; then pass "DELETE answers 200"; else fail "DELETE answered $CODE"; fi
+COUNT=$(repo_gauges | wc -l)
+if [ "$COUNT" -eq 0 ]; then pass "a deleted repository has none"; else fail "$COUNT gauges left after the DELETE"; fi
+
 # ── Summary ──────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -213,6 +235,7 @@ echo "  - GET /metrics returns 200"
 echo "  - Content-Type: text/plain"
 echo "  - knot_build_info present with version labels"
 echo "  - Core metric families exposed (http, repos, uptime, queue)"
+echo "  - The gauges of a repository are exported until it is deleted"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"

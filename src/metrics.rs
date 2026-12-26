@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 
-use crate::models::{AppState, RepoStatus};
+use crate::models::{AppState, RepoEntry, RepoStatus};
 
 pub(crate) const KNOWN_ROUTES: &[&str] = &[
     "/api/repos",
@@ -112,42 +113,6 @@ fn describe_metrics() {
         "knot_indexing_duration_seconds",
         "Indexing job duration in seconds"
     );
-    describe_gauge!(
-        "knot_indexing_percent_complete",
-        "Indexing progress as a percentage (0-100)"
-    );
-    describe_gauge!(
-        "knot_indexing_stage_percent",
-        "Progress of the current indexing stage as a percentage (0-100)"
-    );
-    describe_gauge!(
-        "knot_indexing_total_entities",
-        "Number of entities to ingest during current indexing run"
-    );
-    describe_gauge!(
-        "knot_indexing_relationships_created",
-        "Number of relationships created during current indexing run"
-    );
-    describe_gauge!(
-        "knot_indexing_total_relationships",
-        "Number of relationships to create during current indexing run"
-    );
-    describe_gauge!(
-        "knot_indexing_parsed_files",
-        "Number of files parsed during current indexing run"
-    );
-    describe_gauge!(
-        "knot_indexing_total_files",
-        "Total number of files to parse during current indexing run"
-    );
-    describe_gauge!(
-        "knot_indexing_entities_ingested",
-        "Number of entities ingested during current indexing run"
-    );
-    describe_gauge!(
-        "knot_indexing_last_success_timestamp_seconds",
-        "Unix timestamp of the last successful indexing completion"
-    );
 
     describe_gauge!(
         "knot_repositories_total",
@@ -171,10 +136,7 @@ fn describe_metrics() {
     );
 }
 
-fn refresh_runtime_gauges(state: &AppState) {
-    let mut registry = state.registry.lock().unwrap();
-    let repos = registry.list();
-
+fn refresh_runtime_gauges(state: &AppState, repos: &[RepoEntry]) {
     let total = repos.len();
     gauge!("knot_repositories_total").set(total as f64);
 
@@ -193,17 +155,18 @@ fn refresh_runtime_gauges(state: &AppState) {
         gauge!("knot_repositories_by_status", "status" => *label).set(count as f64);
     }
 
-    drop(registry);
-
     gauge!("knot_queue_available_capacity").set(state.job_tx.capacity() as f64);
     gauge!("knot_process_uptime_seconds").set(state.start_time.elapsed().as_secs_f64());
 }
 
 pub async fn metrics_handler(state: Arc<AppState>, handle: PrometheusHandle) -> impl IntoResponse {
-    refresh_runtime_gauges(&state);
+    let repos = state.registry.list();
+    refresh_runtime_gauges(&state, &repos);
+    let registered: HashSet<&str> = repos.iter().map(|repo| repo.id.as_str()).collect();
+    let of_repos = crate::repo_gauges::global().render(|id| registered.contains(id));
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        handle.render(),
+        handle.render() + &of_repos,
     )
 }
 
@@ -266,37 +229,12 @@ pub fn record_indexing_job(repo_id: &str, kind: JobKind, ok: bool, dur: Duration
     .record(dur.as_secs_f64());
 }
 
-pub fn set_indexing_progress(
-    repo_id: &str,
-    stage: &str,
-    snap: &knot::pipeline::progress::IndexingProgress,
-) {
-    let repo_str = repo_id.to_string();
-    let stage_str = stage.to_string();
-    gauge!("knot_indexing_percent_complete", "repo_id" => repo_str.clone(), "stage" => stage_str.clone())
-        .set(snap.percent_complete as f64);
-    gauge!("knot_indexing_stage_percent", "repo_id" => repo_str.clone(), "stage" => stage_str)
-        .set(snap.stage_percent as f64);
-    gauge!("knot_indexing_parsed_files", "repo_id" => repo_str.clone())
-        .set(snap.parsed_files as f64);
-    gauge!("knot_indexing_total_files", "repo_id" => repo_str.clone()).set(snap.total_files as f64);
-    gauge!("knot_indexing_entities_ingested", "repo_id" => repo_str.clone())
-        .set(snap.entities_ingested as f64);
-    gauge!("knot_indexing_total_entities", "repo_id" => repo_str.clone())
-        .set(snap.total_entities as f64);
-    gauge!("knot_indexing_relationships_created", "repo_id" => repo_str.clone())
-        .set(snap.relationships_created as f64);
-    gauge!("knot_indexing_total_relationships", "repo_id" => repo_str)
-        .set(snap.total_relationships as f64);
-}
-
 pub fn set_last_success(repo_id: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    gauge!("knot_indexing_last_success_timestamp_seconds", "repo_id" => repo_id.to_string())
-        .set(now);
+    crate::repo_gauges::global().set_last_success(repo_id, now);
 }
 
 pub fn set_build_info(embed_model: &str) {
@@ -439,52 +377,6 @@ mod tests {
         );
     }
 
-    /// Issue #45: the stage's own percentage and the relationship counters
-    /// are exported next to the overall percentage.
-    #[test]
-    fn test_set_indexing_progress_exports_the_stage_gauges() {
-        use metrics_util::debugging::DebugValue;
-
-        // A recorder of its own: reading the shared one resets its gauges,
-        // which races with the other tests.
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        let snap = knot::pipeline::progress::IndexingProgress {
-            repo_name: "stage-gauges".into(),
-            stage: knot::pipeline::progress::IndexingStage::ResolvingReferences,
-            percent_complete: 95.0,
-            stage_percent: 68.0,
-            total_entities: 1573,
-            relationships_created: 1540,
-            total_relationships: 2261,
-            ..Default::default()
-        };
-        metrics::with_local_recorder(&recorder, || {
-            set_indexing_progress("stage-gauges", "resolving_references", &snap);
-        });
-
-        let gauges: std::collections::HashMap<String, f64> = snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter_map(|(key, _, _, value)| match value {
-                DebugValue::Gauge(v) => Some((key.key().name().to_string(), v.into_inner())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(gauges.get("knot_indexing_percent_complete"), Some(&95.0));
-        assert_eq!(gauges.get("knot_indexing_stage_percent"), Some(&68.0));
-        assert_eq!(gauges.get("knot_indexing_total_entities"), Some(&1573.0));
-        assert_eq!(
-            gauges.get("knot_indexing_relationships_created"),
-            Some(&1540.0)
-        );
-        assert_eq!(
-            gauges.get("knot_indexing_total_relationships"),
-            Some(&2261.0)
-        );
-    }
-
     #[test]
     fn test_refresh_runtime_gauges_does_not_panic() {
         use crate::models::{AuthType, RepoEntry};
@@ -543,7 +435,7 @@ mod tests {
             })),
             embedder: None,
             workspace_dir: dir.path().to_string_lossy().into(),
-            registry: Arc::new(Mutex::new(registry)),
+            registry: Arc::new(crate::registry::SharedRegistry::new(registry)),
             job_tx,
             qdrant_url: "http://localhost:9999".into(),
             qdrant_collection: "test".into(),
@@ -561,6 +453,6 @@ mod tests {
             progress_trackers: Arc::new(Mutex::new(HashMap::new())),
         };
 
-        refresh_runtime_gauges(&state);
+        refresh_runtime_gauges(&state, &state.registry.list());
     }
 }

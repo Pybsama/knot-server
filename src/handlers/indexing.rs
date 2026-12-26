@@ -61,12 +61,7 @@ fn clean_sync(state: &AppState, id: &str) -> Result<String, HandlerError> {
              KNOT_SERVER_ALLOW_CLEAN_SYNC=true to allow them",
         )));
     }
-    let entry = state
-        .registry
-        .lock()
-        .ok()
-        .and_then(|mut registry| registry.get(id).cloned());
-    let Some(entry) = entry else {
+    let Some(entry) = state.registry.get(id) else {
         return Err(HandlerError::from(error_response(
             StatusCode::NOT_FOUND,
             format!("Repository '{id}' not found"),
