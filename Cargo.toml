@@ -50,6 +50,7 @@ knot = "1.35.1"
 rust-mcp-sdk = "1.1"
 ignore = "0.4"
 same-file = "1"
+semver = "1"
 axum = "0.8.9"
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"

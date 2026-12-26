@@ -526,6 +526,8 @@ pub struct AppState {
     pub mcp_allowed_origins: Vec<String>,
     pub start_time: std::time::Instant,
     pub progress_trackers: Arc<Mutex<HashMap<String, Arc<ProgressTracker>>>>,
+    /// The last run of clean syncs this node accepted (issue #100).
+    pub last_rebuild_run: crate::rebuild::LastRun,
 }
 
 impl AppState {

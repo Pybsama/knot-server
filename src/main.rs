@@ -12,6 +12,7 @@ mod log_buffer;
 mod metrics;
 mod models;
 mod progress_store;
+mod rebuild;
 mod registry;
 mod repo_gauges;
 mod scheduler;
@@ -152,6 +153,7 @@ async fn main() -> anyhow::Result<()> {
         mcp_allowed_origins: cfg.mcp_allowed_origins(),
         start_time,
         progress_trackers: Arc::new(Mutex::new(HashMap::new())),
+        last_rebuild_run: rebuild::LastRun::default(),
     });
 
     // Spawn the worker loop
@@ -240,6 +242,10 @@ async fn main() -> anyhow::Result<()> {
             handlers::delete_repo_handler
         ))
         .routes(routes!(handlers::sync_repo_handler))
+        .routes(routes!(
+            handlers::sync_outdated_handler,
+            handlers::outdated_run_handler
+        ))
         .routes(routes!(handlers::progress_handler))
         .routes(routes!(handlers::batch_progress_handler))
         .routes(routes!(handlers::search_handler))

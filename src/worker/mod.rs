@@ -688,7 +688,7 @@ async fn run_pipeline_with_progress(
 
 /// This build's knot version, unless `build.rs` could not read it and
 /// recorded `unknown`, which is no version to record.
-fn known_knot_version() -> Option<&'static str> {
+pub(crate) fn known_knot_version() -> Option<&'static str> {
     Some(env!("KNOT_VERSION")).filter(|version| *version != "unknown")
 }
 

@@ -76,6 +76,23 @@ pub fn build_repo_edge_query() -> &'static str {
      RETURN DISTINCT a.name AS source, b.name AS target"
 }
 
+/// The `DEPENDS_ON` edges between the repositories `names`, as (consumer,
+/// library).
+pub(crate) async fn depends_on_edges(
+    graph: &Graph,
+    names: Vec<String>,
+) -> Result<Vec<(String, String)>, neo4rs::Error> {
+    let edge_query = query(build_repo_edge_query()).param("names", names);
+    let mut rows = graph.execute(edge_query).await?;
+    let mut edges = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if let (Ok(source), Ok(target)) = (row.get("source"), row.get("target")) {
+            edges.push((source, target));
+        }
+    }
+    Ok(edges)
+}
+
 pub struct RawRepoNode {
     pub name: String,
     pub build_system: Option<String>,
@@ -290,21 +307,12 @@ pub async fn repo_graph_handler(
 
     let mut edges = Vec::new();
     if names.len() > 1 {
-        let edge_query_str = build_repo_edge_query();
-        let edge_query = query(edge_query_str).param("names", names);
-        let mut edge_rows = graph.execute(edge_query).await.map_err(|e| {
+        edges = depends_on_edges(&graph, names).await.map_err(|e| {
             error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("Neo4j edge query failed: {e}"),
             )
         })?;
-        while let Ok(Some(row)) = edge_rows.next().await {
-            if let (Ok(source), Ok(target)) =
-                (row.get::<String>("source"), row.get::<String>("target"))
-            {
-                edges.push((source, target));
-            }
-        }
     }
 
     let response = map_repo_graph(

@@ -47,6 +47,7 @@ pub(crate) async fn create_test_state_with_capacity(
             mcp_allowed_origins: Vec::new(),
             start_time: std::time::Instant::now(),
             progress_trackers: Arc::new(Mutex::new(HashMap::new())),
+            last_rebuild_run: Default::default(),
         }),
         job_rx,
     )
@@ -130,6 +131,10 @@ mod tests {
             .route("/api/repos/{id}/graph/expand", get(graph_expand_handler))
             .route("/api/repos/{id}/graph/repos", get(repo_graph_handler))
             .route("/api/repos/{id}/sync", post(sync_repo_handler))
+            .route(
+                "/api/sync/outdated",
+                get(outdated_run_handler).post(sync_outdated_handler),
+            )
             .route("/api/webhook/{id}", post(webhook_handler))
             .route("/api/health", get(health_handler))
             .route("/graph", get(graph_viewer_handler))
@@ -972,6 +977,40 @@ mod tests {
                 vectors_seen_in: None,
             })
             .unwrap();
+    }
+
+    /// Issue #100: what is refused before Neo4j is asked for the order, which
+    /// is an error, as here, when it does not answer.
+    #[tokio::test]
+    async fn sync_outdated_refuses_before_it_requests_anything() {
+        let dir = TempDir::new().unwrap();
+        let (mut state, _job_rx) = create_test_state_with_tempdir(&dir).await;
+        add_registry_entry(&state, "app").await;
+        let post = async |state: &Arc<AppState>, query: &str| {
+            let uri = format!("/api/sync/outdated{query}");
+            let request = Request::post(uri).body(Body::empty()).unwrap();
+            let app = build_test_app(state.clone());
+            app.oneshot(request).await.unwrap().status()
+        };
+        for query in ["", "?repo=", "?repo=%20,", "?repo=app,ghost"] {
+            assert_eq!(
+                post(&state, query).await,
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+        for query in ["?repo=all", "?repo=app&dry_run=true"] {
+            assert_eq!(
+                post(&state, query).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{query}"
+            );
+        }
+        let (status, _) = get_error(build_test_app(state.clone()), "/api/sync/outdated").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "no run yet");
+
+        Arc::get_mut(&mut state).unwrap().allow_clean_sync = false;
+        assert_eq!(post(&state, "?repo=all").await, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

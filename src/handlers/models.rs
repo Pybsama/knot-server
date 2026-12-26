@@ -42,6 +42,18 @@ pub struct SyncParams {
     pub clean: bool,
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct SyncOutdatedParams {
+    /// The repositories to look at, comma-separated, or `all`. Required: an
+    /// upgrade does not always concern every repository.
+    #[param(example = "all")]
+    pub repo: Option<String>,
+    /// Return what the run would do, and request nothing
+    #[serde(default)]
+    #[param(default = false)]
+    pub dry_run: bool,
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct CallersParams {
     /// Name of the entity to find callers for

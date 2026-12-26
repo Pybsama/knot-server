@@ -5,7 +5,9 @@ use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
 use crate::handlers::models::*;
+use crate::handlers::scope::{ResolvedScope, registered_ids, scope_or_error, unknown_repos_error};
 use crate::models::AppState;
+use crate::rebuild::{RebuildRun, RunRefusal};
 
 #[utoipa::path(
     post,
@@ -50,32 +52,138 @@ pub async fn sync_repo_handler(
         .into_response()
 }
 
+/// How long Neo4j has to say which repositories depend on which.
+const DEPENDENCIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[utoipa::path(
+    post,
+    path = "/api/sync/outdated",
+    tag = "Indexing",
+    params(SyncOutdatedParams),
+    responses(
+        (status = 200, description = "`dry_run=true`: what the run would do", body = RebuildRun),
+        (status = 202, description = "Run started, as planned", body = RebuildRun),
+        (status = 400, description = "`repo` is missing, or names a repository that is not registered", body = ErrorResponse),
+        (status = 403, description = "The server does not allow clean syncs (`KNOT_SERVER_ALLOW_CLEAN_SYNC`)", body = ErrorResponse),
+        (status = 409, description = "A run is active, on this node or another, or the job queue holds a single job", body = ErrorResponse),
+        (status = 503, description = "Neo4j does not say which repositories depend on which", body = ErrorResponse),
+    ),
+    description = "Clean-sync, one at a time, those of the repositories in `repo` whose index an older knot than this server's built (`last_full_rebuild_knot_version` older or null), each library before the repositories depending on it, as an upgrade note may ask. The order comes from the dependencies their manifests declare. A repository that is not outdated, or has no checkout to rebuild from, is `skipped` with the reason. When a library fails, or is skipped while outdated, those depending on it are `blocked` and the others go on. `cycles` lists the repositories that depend on each other, for which no order is right. The run lives in the memory of the node that accepted it: if that node stops, the rest is not requested, and the same request goes on with what is left. `dry_run=true` returns the plan and requests nothing. Allowed by `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.",
+)]
+pub async fn sync_outdated_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<SyncOutdatedParams>,
+) -> Result<Response, HandlerError> {
+    check_clean_sync_allowed(&state)?;
+    let selected = selected_repos(&state, params.repo.as_deref())?;
+    let edges = registered_dependencies(&state).await.map_err(|reason| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "Neo4j does not say which repositories depend on which, so nothing was \
+                 requested: {reason}"
+            ),
+        )
+    })?;
+    let (code, run) = if params.dry_run {
+        let plan = crate::rebuild::plan(&state, &selected, &edges);
+        (StatusCode::OK, plan)
+    } else {
+        let run = crate::rebuild::start(&state, &selected, &edges);
+        (StatusCode::ACCEPTED, run)
+    };
+    match run {
+        Ok(run) => Ok((code, Json(run)).into_response()),
+        Err(RunRefusal::Conflict(reason)) => {
+            Err(error_response(StatusCode::CONFLICT, reason).into())
+        }
+        Err(RunRefusal::Failed(reason)) => {
+            Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, reason).into())
+        }
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/sync/outdated",
+    tag = "Indexing",
+    responses(
+        (status = 200, description = "The last run, active while `finished_at` is null", body = RebuildRun),
+        (status = 404, description = "This node has accepted no run since it started", body = ErrorResponse),
+    ),
+    description = "The last run of `POST /api/sync/outdated` this node accepted, with each repository `waiting`, `running`, `done`, `failed`, `skipped` or `blocked`. Another node does not know of it.",
+)]
+pub async fn outdated_run_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.last_rebuild_run.get() {
+        Some(run) => (StatusCode::OK, Json(run)).into_response(),
+        None => error_response(
+            StatusCode::NOT_FOUND,
+            "This node has accepted no run since it started",
+        ),
+    }
+}
+
+/// The registered repositories the required parameter `repo` names.
+fn selected_repos(state: &AppState, raw: Option<&str>) -> Result<Vec<String>, HandlerError> {
+    let raw = raw.unwrap_or_default();
+    // Read as `all` by the scopes of the search routes.
+    if raw.split(',').all(|id| id.trim().is_empty()) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "Missing 'repo': the ids of the repositories, comma-separated, or 'all'",
+        )
+        .into());
+    }
+    match scope_or_error(state, Some(raw)) {
+        Ok(ResolvedScope::Scope(scope)) => Ok(scope.filter_names()),
+        Ok(ResolvedScope::NoRepositories) => Ok(Vec::new()),
+        Err(unknown) => Err(unknown_repos_error(&unknown).into()),
+    }
+}
+
+/// The dependencies between the registered repositories, or why Neo4j does
+/// not tell them.
+async fn registered_dependencies(state: &AppState) -> Result<Vec<(String, String)>, String> {
+    let graph = neo4rs::Graph::new(&state.neo4j_uri, &state.neo4j_user, &state.neo4j_password)
+        .map_err(|e| e.to_string())?;
+    let edges = crate::handlers::repo_graph::depends_on_edges(&graph, registered_ids(state));
+    match tokio::time::timeout(DEPENDENCIES_TIMEOUT, edges).await {
+        Ok(edges) => edges.map_err(|e| e.to_string()),
+        Err(_) => Err(format!(
+            "no answer within {}s",
+            DEPENDENCIES_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+fn check_clean_sync_allowed(state: &AppState) -> Result<(), HandlerError> {
+    if state.allow_clean_sync {
+        return Ok(());
+    }
+    Err(HandlerError::from(error_response(
+        StatusCode::FORBIDDEN,
+        "Clean syncs are not allowed on this server: start it with \
+         KNOT_SERVER_ALLOW_CLEAN_SYNC=true to allow them",
+    )))
+}
+
 /// Request a clean sync of `id` (issue #44), once the server allows it and
 /// the repository has a checkout to rebuild the index from. Returns the 202
 /// message, or the error response to send instead.
 fn clean_sync(state: &AppState, id: &str) -> Result<String, HandlerError> {
-    if !state.allow_clean_sync {
-        return Err(HandlerError::from(error_response(
-            StatusCode::FORBIDDEN,
-            "Clean syncs are not allowed on this server: start it with \
-             KNOT_SERVER_ALLOW_CLEAN_SYNC=true to allow them",
-        )));
-    }
+    check_clean_sync_allowed(state)?;
     let Some(entry) = state.registry.get(id) else {
         return Err(HandlerError::from(error_response(
             StatusCode::NOT_FOUND,
             format!("Repository '{id}' not found"),
         )));
     };
-    let checkout = std::path::Path::new(&entry.local_path).join(".git");
-    crate::models::validate_repo_dir(&state.workspace_dir, &entry)
-        .and_then(|()| crate::worker::clean_plan(&entry, checkout.exists()).map(|_| ()))
-        .map_err(|reason| {
-            HandlerError::from(error_response(
-                StatusCode::CONFLICT,
-                format!("Cannot rebuild the index of '{id}': {reason}"),
-            ))
-        })?;
+    crate::rebuild::check_clean_sync(state, &entry).map_err(|reason| {
+        HandlerError::from(error_response(
+            StatusCode::CONFLICT,
+            format!("Cannot rebuild the index of '{id}': {reason}"),
+        ))
+    })?;
     match crate::jobs::request_clean_sync(state, id) {
         crate::jobs::JobOutcome::AlreadyQueued => Ok(
             "Clean sync job not enqueued: the job already queued for this repository runs it"

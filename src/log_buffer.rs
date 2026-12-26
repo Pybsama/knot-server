@@ -99,6 +99,7 @@ impl Service {
         } else if in_module(target, "knot_server::scheduler")
             || in_module(target, "knot_server::change_check")
             || in_module(target, "knot_server::vector_check")
+            || in_module(target, "knot_server::rebuild")
         {
             Service::Scheduler
         } else if in_module(target, "knot::pipeline") {
@@ -490,6 +491,7 @@ mod tests {
             ("knot_server::scheduler", Service::Scheduler),
             ("knot_server::change_check", Service::Scheduler),
             ("knot_server::vector_check", Service::Scheduler),
+            ("knot_server::rebuild", Service::Scheduler),
             ("knot::pipeline", Service::Pipeline),
             ("knot::pipeline::runner", Service::Pipeline),
             // The [Progress] lines (knot 1.24.2, issue #45).

@@ -49,6 +49,15 @@ pub fn acquire_file_lock(lock_path: &Path) -> anyhow::Result<FileLock> {
     Ok(FileLock::new(file))
 }
 
+/// [`acquire_file_lock`], or `None` when another holder has the lock.
+pub fn try_file_lock(lock_path: &Path) -> anyhow::Result<Option<FileLock>> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(lock_path)?;
+    Ok(try_lock(&file)?.then(|| FileLock::new(file)))
+}
+
 /// Longest pause between two attempts of [`acquire_file_lock_waiting`].
 const WAIT_MAX_DELAY: Duration = Duration::from_millis(50);
 

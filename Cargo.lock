@@ -1921,6 +1921,7 @@ dependencies = [
  "rust-mcp-sdk",
  "rustix",
  "same-file",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

@@ -16,6 +16,7 @@ pub(crate) const KNOWN_ROUTES: &[&str] = &[
     "/api/repos",
     "/api/repos/{id}",
     "/api/repos/{id}/sync",
+    "/api/sync/outdated",
     "/api/repos/{id}/progress",
     "/api/progress",
     "/api/repos/{id}/search",
@@ -451,6 +452,7 @@ mod tests {
             mcp_allowed_origins: Vec::new(),
             start_time: Instant::now(),
             progress_trackers: Arc::new(Mutex::new(HashMap::new())),
+            last_rebuild_run: Default::default(),
         };
 
         refresh_runtime_gauges(&state, &state.registry.list());
