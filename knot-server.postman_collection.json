@@ -1024,6 +1024,60 @@
       "response": []
     },
     {
+      "name": "Clean-sync outdated repos",
+      "request": {
+        "method": "POST",
+        "header": [],
+        "description": "Clean-sync, one at a time and libraries first, those of the repositories in `repo` (ids, or `all`) whose index an older knot built (issue #100). `dry_run=true` returns the plan and requests nothing; set it to `false` to start the run. Needs KNOT_SERVER_ALLOW_CLEAN_SYNC=true on the server: 403 otherwise. 409 while another run is active.",
+        "url": {
+          "raw": "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "3000",
+          "path": [
+            "api",
+            "sync",
+            "outdated"
+          ],
+          "query": [
+            {
+              "key": "repo",
+              "value": "all"
+            },
+            {
+              "key": "dry_run",
+              "value": "true"
+            }
+          ]
+        }
+      },
+      "response": []
+    },
+    {
+      "name": "Get outdated repos run",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "description": "The last run of clean syncs this node accepted, with the state of each repository. 404 when there is none.",
+        "url": {
+          "raw": "http://localhost:3000/api/sync/outdated",
+          "protocol": "http",
+          "host": [
+            "localhost"
+          ],
+          "port": "3000",
+          "path": [
+            "api",
+            "sync",
+            "outdated"
+          ]
+        }
+      },
+      "response": []
+    },
+    {
       "name": "Indexing Progress",
       "request": {
         "method": "GET",
@@ -1135,7 +1189,7 @@
             "HikariCP"
           ]
         },
-        "description": "Removes the repository from the registry and deletes its index and local directory. When a job of the repository is running, the node running it removes what the job wrote once it ends."
+        "description": "Removes the repository from the registry and deletes its index and local directory. When a job of the repository is running, the node running it removes what the job wrote once it ends. 503 while Neo4j or Qdrant does not answer: nothing is deleted, repeat it later."
       },
       "response": []
     },

@@ -203,6 +203,27 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > - `/mcp` answers with an error to an argument of a type its tool does not allow, such as
 >   `repo_name: 5`, `[]` or `[42]`, which used to search every repository. Leave `repo_name` out, or
 >   send `null` or `"all"`, for that.
+>
+> ⚠️ **Upgrading to v0.28.0 (knot 1.37.0) — clean-sync every repository holding source code, libraries first.**
+> - Upgrade every node of a cluster first: one still on 0.27.0 writes the old names and edges. Then
+>   ask one node, running with `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`, for
+>   [`POST /api/sync/outdated?repo=all`](#clean-sync-every-outdated-repository), which goes in the
+>   right order. `last_full_rebuild_knot_version` in `GET /api/repos` shows which are done.
+> - The order matters because some names change: a Rust method defined by a trait is named after the
+>   trait, a Python constant of a class carries the class, and so do the members of an object in a
+>   JavaScript or TypeScript class field (`Page.store.open`, was `Page.open`). Those of a Kotlin
+>   object expression are named after it. Other repositories' edges into such an entity are dropped
+>   when its repository is rebuilt, and come back when each consumer is rebuilt after it. Update any
+>   client that stored those names.
+> - `callers` changes: a method called on a value is that of the value's type, so unrelated callers
+>   of `push`, `get` or `map` are gone, and a function handed over as a value (`register(handle)`)
+>   now lists where, as a reference. A few real callers can go too, where the value is of a type of
+>   another repository.
+> - `DELETE /api/repos/:id` answers `503` while Neo4j or Qdrant is down, instead of `200` with part of
+>   the index left behind. Repeat it once they answer.
+> - A file that is too broken to parse no longer blocks the queue or empties the index. It is left
+>   out, and named in a warning of the `pipeline` service (`Skipping <path>: <reason>`), with the
+>   repository `indexed`.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -423,8 +444,8 @@ no longer declares is dropped. A re-registration (other than a switch between a 
 working tree and its own `.git`), or a sync that has to clone again, does not keep
 them yet: they come back with a clean sync of each consumer.
 
-The route is unauthenticated, so clean syncs are refused with `403` unless the
-server runs with `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. Expose the route only to
+The routes are unauthenticated, so clean syncs are refused with `403` unless the
+server runs with `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. Expose them only to
 operators, for example through a reverse proxy.
 
 - A remote repository without a checkout, or whose checkout is not in this server's
@@ -448,6 +469,46 @@ operators, for example through a reverse proxy.
   A server restarted during a clean pass resumes it.
 - It does not help after switching to an embedding model of another dimension: the
   [startup guard](#startup-embed-guard) stops the server before it serves anything.
+
+#### Clean-sync every outdated repository
+
+`POST /api/sync/outdated?repo=all` clean-syncs the repositories an older knot built, one
+at a time, each library before the repositories depending on it. Use it when an upgrade
+note asks to rebuild many repositories. It needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=true` too.
+
+| Parameter | Description |
+|-----------|-------------|
+| `repo` | Required: the ids to look at, comma-separated, or `all`. An upgrade note may name some languages only, and the server cannot tell which repositories hold them. |
+| `dry_run` | `true` returns the plan (`200`) and requests nothing. |
+
+```bash
+curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" | jq   # the plan
+curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all" | jq                # 202: started
+curl -s "http://localhost:3000/api/sync/outdated" | jq                                 # how it goes
+```
+
+A repository is outdated when its `last_full_rebuild_knot_version` is `null` or older than
+the server's knot. The answer lists the repositories in the order they are rebuilt, each
+with its `state`:
+
+| `state` | Meaning |
+|---------|---------|
+| `waiting`, `running`, `done` | To rebuild, being rebuilt, rebuilt by this knot version |
+| `skipped` | Not rebuilt, for the `reason` given: it is not outdated, it was deleted, or it has no checkout to rebuild from |
+| `failed` | Its job failed (`reason`), or a node with another knot version ran it |
+| `blocked` | Not requested: it depends, directly or not, on `blocked_by`, which failed or was skipped while outdated |
+
+- The order comes from the dependencies declared in the manifests (`DEPENDS_ON`), also through
+  registered repositories that were not asked for. Without Neo4j to read them, it answers `503`.
+  `cycles` lists the repositories that depend on each other: no order is right for them, and one
+  may need a second clean sync.
+- One run at a time in a cluster: another request answers `409` meanwhile. So does a server with
+  `KNOT_SERVER_QUEUE_CAPACITY=1`, since a run leaves a slot of the queue to other requests.
+- Only the node that accepted the run shows it, and it ends with that node: the clean sync already
+  requested resumes as any other, and the rest is not requested. Send the request again to go on:
+  what is done is skipped.
+- A webhook, a manual sync or another node can still index a repository out of turn.
+- Search and callers are partial for each repository while it is rebuilt.
 
 In a cluster, enable the flag only once every node sharing the workspace runs a
 version with clean syncs. An older node drops the pending clean sync when it
@@ -622,7 +683,7 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
   | `webhook` | `knot_server::handlers::webhooks` |
   | `mcp` | `knot_server::handlers::mcp` |
   | `worker` | `knot_server::worker*`, `knot_server::git`, `knot_server::locking` |
-  | `scheduler` | `knot_server::scheduler`, `knot_server::change_check`, `knot_server::vector_check` |
+  | `scheduler` | `knot_server::scheduler`, `knot_server::change_check`, `knot_server::vector_check`, `knot_server::rebuild` |
   | `pipeline` | `knot::pipeline::*` |
   | `db` | `knot::db::*` |
   | `other` | anything else |
@@ -767,7 +828,7 @@ almost 1:1, with these differences:
 | HTTP endpoint catalogue | `list_endpoints` | — **MCP only** (the graph API reaches endpoints through `ROUTES_TO` edges, and `find_callers` / the callers routes report them in the `routes_to` bucket) |
 | Cross-repo dependencies | `list_repo_dependencies` | `GET /api/repos/{id}/deps`, `GET /api/repos/{id}/graph/repos` |
 | List indexed repositories | `list_repositories` | `GET /api/repos` |
-| Register / sync / delete a repository | — **REST only** | `POST /api/repos`, `POST /api/repos/{id}/sync`, `DELETE /api/repos/{id}` |
+| Register / sync / delete a repository | — **REST only** | `POST /api/repos`, `POST /api/repos/{id}/sync`, `POST /api/sync/outdated`, `DELETE /api/repos/{id}` |
 | Server health, indexing progress | — **REST only** | `GET /api/health`, `GET /api/repos/{id}/progress` |
 | Raw entity subgraph | — **REST only** | `GET /api/repos/{id}/graph` |
 
@@ -1027,9 +1088,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, use the release tag in the URL (e.g. `v0.27.0`):
+For a specific version, use the release tag in the URL (e.g. `v0.28.0`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.27.0/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.28.0/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)
@@ -1418,7 +1479,7 @@ Restart the agent afterwards so it discovers them. The old one-liner
 | `KNOT_SERVER_METRICS_ENABLED` | `true` | Enable Prometheus metrics endpoint at `/metrics` |
 | `KNOT_SERVER_MCP_ENABLED` | `true` | Enable the stateless MCP endpoint at `/mcp` |
 | `KNOT_SERVER_MCP_ALLOWED_ORIGINS` | *(none)* | Origins, comma-separated, whose browser pages may call `/mcp` besides the loopback ones (`http(s)://localhost`, `127.0.0.1`, `[::1]`, any port), e.g. `https://tools.example.com`; `*` allows any. Write each as the browser sends it, `scheme://host[:port]` without a path; the startup log warns about an entry that can never match. A request with another `Origin` gets `403`; one without `Origin` (every non-browser client) is served. |
-| `KNOT_SERVER_ALLOW_CLEAN_SYNC` | `false` | Accept `POST /api/repos/{id}/sync?clean=true`, which deletes a repository's index and rebuilds it from every file (see [Clean sync](#-clean-sync)). Otherwise a clean sync answers `403`. In a cluster, enable it only once every node runs a version that has it. |
+| `KNOT_SERVER_ALLOW_CLEAN_SYNC` | `false` | Accept `POST /api/repos/{id}/sync?clean=true` and `POST /api/sync/outdated`, which delete a repository's index and rebuild it from every file (see [Clean sync](#-clean-sync)). Otherwise a clean sync answers `403`. In a cluster, enable it only once every node runs a version that has it. |
 | `KNOT_SERVER_LOG_BUFFER_LINES` | `2000` | Number of recent log lines kept in memory for `GET /api/logs` and the `/graph` logs panel. Must be between `1` and `1000000`. |
 
 > **Note:** When using Docker Compose, export `KNOT_SERVER_PORT` _before_ `docker compose up`
