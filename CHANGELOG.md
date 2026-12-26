@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
-## [Unreleased]
+## [0.28.0] - 2026-12-26
+
+### Added
+- **`POST /api/sync/outdated` clean-syncs the repositories an older knot built, libraries before their consumers** ([#100](https://github.com/raultov/knot-server/issues/100)). One at a time, on one node of the cluster, leaving a slot of the job queue free. When a library fails, those depending on it are not requested and the others go on. `dry_run=true` returns the plan, and `GET /api/sync/outdated` shows how the run goes. It needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`, as any clean sync.
+
+### Changed
+- **knot 1.37.0**, from 1.35.1 ([#99](https://github.com/raultov/knot-server/issues/99); release notes of [1.36.0](https://github.com/raultov/knot/releases/tag/v1.36.0) and [1.37.0](https://github.com/raultov/knot/releases/tag/v1.37.0)):
+  - One file no longer hangs a job, and every job queued behind it, nor empties an index: a Kotlin file ending in an annotation, or an `application*.yml` that does not parse. A file that cannot be parsed is left out, with a warning in the logs.
+  - A method called on a value is that of the value's type, in every language, so `callers` lists fewer unrelated rows. The type of a field or of a returned value written in another file, and the items of a container, are followed too (knot#235), except in Rust. TypeScript default imports under another name get their callers.
+  - A function handed over as a value (`register(handle)`) has a `REFERENCES` edge in C, C++, C#, Kotlin, Python and Rust (knot#237), and the arrow functions of a JavaScript or TypeScript object are entities (knot#236).
+  - Java, Kotlin, Groovy and C# overrides of an interface declared in a registered library get their `OVERRIDES` edge, when the library was indexed first.
+  - Files in UTF-16, or with an invalid byte, are indexed.
+
+  Upgrade every node, then clean-sync every repository holding source code, libraries first (`POST /api/sync/outdated?repo=all`): some names change, such as those of the Rust methods a trait defines, or of the members of a Kotlin object expression.
 
 ### Fixed
 - **`/metrics` kept the gauges of a deleted repository** ([#95](https://github.com/raultov/knot-server/issues/95)), so the age of its last index grew for ever in Grafana. They go with the repository, on every node.
