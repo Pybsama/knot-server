@@ -32,6 +32,9 @@
 #      is cloned afresh and checked out (#81), and the queued one indexes the
 #      new URL's content (#82). A sync of a checkout with the index.lock of a
 #      killed git removes it and completes (#83).
+#  AT, AU. A Kotlin file ending in an annotation without a last line break,
+#      and an application.yml that does not parse, hold up neither their
+#      repository nor the one queued behind it (knot 1.36.0, #99).
 
 set -e
 set -u
@@ -424,6 +427,41 @@ fi
 kill "$STATIC_PID" 2>/dev/null || true
 stop_side_server
 
+# ── Tests AT and AU: a file that knot 1.35.1 parsed for ever (knot 1.36.0, #99) ──
+# stubborn_file_test <repo> <file> <content>: a repository with that file and a
+# healthy one is indexed, and so is the repository queued behind it. On a
+# server of its own, killed if it hangs.
+stubborn_file_test() {
+    local ws="$FIXTURE_DIR/ws-$1" deadline
+    mkdir -p "$ws" "$FIXTURE_DIR/$1"
+    ln -s /tmp/fastembed_cache_shared "$ws/fastembed_cache"
+    printf 'def healthy_%s():\n    return 1\n' "$1" > "$FIXTURE_DIR/$1/healthy.py"
+    printf '%s' "$3" > "$FIXTURE_DIR/$1/$2"
+    make_tree "$FIXTURE_DIR/$1-next" "next_$1"
+    if ! start_side_server $((SERVER_PORT + 14)) "$FIXTURE_DIR" "$ws" "$SUITE_DIR/side-$1.log"; then
+        fail "the server for $2 starts"
+        return
+    fi
+    # Such a parse can keep the API from answering too.
+    register_repo "$FIXTURE_DIR/$1" > /dev/null || true
+    register_repo "$FIXTURE_DIR/$1-next" > /dev/null || true
+    deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        [ "$(repo_field "$1-next" status)" = indexed ] && break
+        sleep 1
+    done
+    expect "$(repo_field "$1" status)" = indexed "the repository with $2 is indexed"
+    expect "$(repo_field "$1-next" status)" = indexed "so is the one queued behind it"
+    expect "$(search_hits "$1" "healthy_$1")" -ge 1 "a symbol of its healthy file is found"
+    # A parse that never ends would hold up the shutdown too.
+    kill -9 "$SIDE_PID" 2>/dev/null || true
+    stop_side_server
+}
+echo -e "\n${CYAN}Test AT: a Kotlin file ending in an annotation holds up no job${NC}"
+stubborn_file_test openended Last.kt $'class Last {\n    fun go() { stop() }\n    fun stop() {}\n}\nclass Empty\n@Deprecated'
+echo -e "\n${CYAN}Test AU: an application.yml that does not parse holds up no job${NC}"
+stubborn_file_test brokenyaml application.yml $'a: 1\n---\nb: [\n---\nc: 3\nversion: @project.version@\n'
+
 index_suite_summary "Index Recovery" <<'VALIDATED'
   - A silent remote, or one asking for credentials, ends in error and stops neither the queue nor SIGTERM
   - A sync links the unchanged files using what it declares, and re-indexes lost vectors
@@ -431,4 +469,5 @@ index_suite_summary "Index Recovery" <<'VALIDATED'
   - A clone, a re-registration and a sync cut short by a kill are recovered
   - A local library's sync left queued at a restart keeps its consumers' calls
   - A registration over an emptied registry is refused and deletes nothing
+  - A file whose parse does not end or fails holds up neither its repository nor the queue
 VALIDATED

@@ -12,6 +12,8 @@
 #      a sync of one and a re-registration of the other on B run (#79)
 #   6. Stop B, leave a repo in `pulling` with a free lock, and start A with
 #      NFSv4's rule for flock(): it recovers the repo (#86)
+#   7. Start A and B allowing clean syncs: while A clean-syncs an outdated
+#      repo, B refuses to start a run of its own (#100)
 
 set -e
 set -u
@@ -97,7 +99,7 @@ echo -e "${GREEN}knot-server Cluster Coordination E2E${NC}"
 echo -e "${GREEN}========================================${NC}"
 
 # ── Step 0: Setup ────────────────────────────────────────────────
-echo -e "\n${YELLOW}[0/7] Setup: databases, fixtures, build...${NC}"
+echo -e "\n${YELLOW}[0/8] Setup: databases, fixtures, build...${NC}"
 
 # Start the databases (tests/lib/e2e_db.sh)
 e2e_db_start || exit 1
@@ -153,7 +155,7 @@ knot_server_build_bin || exit 1
 BINARY="$KNOT_SERVER_BIN"
 
 # ── Step 1: Start Instance A ─────────────────────────────────────
-echo -e "\n${YELLOW}[1/7] Starting Instance A (port $SERVER_A_PORT)...${NC}"
+echo -e "\n${YELLOW}[1/8] Starting Instance A (port $SERVER_A_PORT)...${NC}"
 
 start_server() {
     local port="$1"
@@ -193,7 +195,7 @@ wait_for_ready() {
 wait_for_ready A "$SERVER_A_PORT" "$SERVER_A_LOG"
 
 # ── Step 2: Register repos via Instance A ────────────────────────
-echo -e "\n${YELLOW}[2/7] Registering repos via Instance A...${NC}"
+echo -e "\n${YELLOW}[2/8] Registering repos via Instance A...${NC}"
 
 BASE_A="http://localhost:$SERVER_A_PORT"
 
@@ -250,7 +252,7 @@ assert_status "$STATUS_A_BETA" "indexed" "repo-beta is indexed on A"
 assert_status "$STATUS_A_GAMMA" "indexed" "repo-gamma is indexed on A"
 
 # ── Step 3: Start Instance B ─────────────────────────────────────
-echo -e "\n${YELLOW}[3/7] Starting Instance B (port $SERVER_B_PORT)...${NC}"
+echo -e "\n${YELLOW}[3/8] Starting Instance B (port $SERVER_B_PORT)...${NC}"
 
 SERVER_B_LOG="/tmp/knot-cluster-e2e-b-$$.log"
 SERVER_B_PID=$(start_server "$SERVER_B_PORT" "$SERVER_B_LOG")
@@ -266,7 +268,7 @@ assert_contains "$LIST_B" '"repo-beta"' "repo-beta visible on B"
 assert_contains "$LIST_B" '"repo-gamma"' "repo-gamma visible on B"
 
 # ── Step 4: Create orphaned lock file and kill Instance A ─────────
-echo -e "\n${YELLOW}[4/7] Simulating orphaned lock after crash of A...${NC}"
+echo -e "\n${YELLOW}[4/8] Simulating orphaned lock after crash of A...${NC}"
 
 LOCK_PATH="$SHARED_WORKSPACE/.locks/repo-alpha.lock"
 
@@ -334,7 +336,7 @@ echo "  repo-alpha lock artificially aged (mtime set to 10s ago)"
 assert_file_exists "$LOCK_PATH" "repo-alpha lock orphaned on disk after crash"
 
 # ── Step 5: Verify B detects stale lock and recovers ─────────────
-echo -e "\n${YELLOW}[5/7] Waiting for B to detect stale lock and recover...${NC}"
+echo -e "\n${YELLOW}[5/8] Waiting for B to detect stale lock and recover...${NC}"
 
 # With poll_interval=2s and stale_lock_timeout=3s, B's scheduler
 # should detect the orphaned lock within ~6 seconds. When it does:
@@ -406,7 +408,7 @@ else
 fi
 
 # ── Step 6: a job queued on a node that dies (#79) ───────────────
-echo -e "\n${YELLOW}[6/7] A sync and a re-registration queued on A when it dies...${NC}"
+echo -e "\n${YELLOW}[6/8] A sync and a re-registration queued on A when it dies...${NC}"
 
 SERVER_A_LOG_2="/tmp/knot-cluster-e2e-a2-$$.log"
 SERVER_A_PID=$(start_server "$SERVER_A_PORT" "$SERVER_A_LOG_2")
@@ -472,7 +474,7 @@ assert_status "$(status_on_b repo-gamma)" "indexed" "B runs the re-registration 
 assert_status "$(class_on_b repo-gamma PushedGamma)" "1" "and indexes the commit pushed meanwhile"
 
 # ── Step 7: a workspace on NFSv4 (#86) ───────────────────────────
-echo -e "\n${YELLOW}[7/7] Recovering an interrupted repo where flock() follows NFSv4's rule...${NC}"
+echo -e "\n${YELLOW}[7/8] Recovering an interrupted repo where flock() follows NFSv4's rule...${NC}"
 
 # NFSv4 refuses an exclusive lock on a file opened read-only (EBADF). A
 # preloaded flock() applies the rule to the local disk of the workspace.
@@ -521,6 +523,44 @@ else
         "and a later sync is enqueued"
 fi
 
+# ── Step 8: One run of clean syncs in the cluster (#100) ─────────
+echo -e "\n${YELLOW}[8/8] Two nodes asked to rebuild the outdated repos...${NC}"
+for PID in "$SERVER_A_PID" "$SERVER_B_PID"; do
+    if [ -n "$PID" ]; then kill "$PID" 2>/dev/null || true; fi
+done
+sleep 2
+export KNOT_SERVER_ALLOW_CLEAN_SYNC=true
+SERVER_A_LOG_4="/tmp/knot-cluster-e2e-a4-$$.log"
+SERVER_B_LOG_4="/tmp/knot-cluster-e2e-b4-$$.log"
+SERVER_A_PID=$(start_server "$SERVER_A_PORT" "$SERVER_A_LOG_4")
+wait_for_ready A "$SERVER_A_PORT" "$SERVER_A_LOG_4"
+SERVER_B_PID=$(start_server "$SERVER_B_PORT" "$SERVER_B_LOG_4")
+wait_for_ready B "$SERVER_B_PORT" "$SERVER_B_LOG_4"
+wait_for_indexed "repo-alpha" "$SERVER_A_PORT" || true
+flock "$SHARED_WORKSPACE/repos.json.lock" sh -c \
+    'jq "(.repositories[] | select(.id == \"repo-alpha\")).last_full_rebuild_knot_version = null" "$1" > "$1.e2e" && mv "$1.e2e" "$1"' \
+    sh "$SHARED_WORKSPACE/repos.json"
+# ask <port>: the code of a request to rebuild repo-alpha.
+ask() {
+    curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$1/api/sync/outdated?repo=repo-alpha"
+}
+# The run waits for as long as another process holds the repo's lock.
+exec 8> "$LOCK_PATH"
+flock -x 8
+assert_status "$(ask "$SERVER_A_PORT")" 202 "A accepts the run"
+assert_status "$(ask "$SERVER_B_PORT")" 409 "B refuses another one meanwhile"
+assert_status "$(ask "$SERVER_A_PORT")" 409 "so does A"
+assert_status "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$SERVER_B_PORT/api/sync/outdated")" 404 \
+    "B knows of no run of its own"
+exec 8>&-
+for _ in $(seq 1 60); do
+    [ "$(curl -s "$BASE_A/api/sync/outdated" | jq '.finished_at != null')" = true ] && break
+    sleep 1
+done
+assert_status "$(curl -s "$BASE_A/api/sync/outdated" | jq -r '.repositories[0].state')" done "A rebuilds the repo"
+assert_status "$(ask "$SERVER_B_PORT")" 202 "B accepts a run once A's has ended"
+rm -f "$SERVER_A_LOG_4" "$SERVER_B_LOG_4"
+
 # ── Summary ──────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}========================================${NC}"
@@ -538,6 +578,7 @@ echo "  - Automatic re-enqueue and recovery by surviving node"
 echo "  - Idle repos' leftover lock files are not taken for orphaned locks"
 echo "  - Jobs queued on a node that died run when another node is asked for them"
 echo "  - A free lock on NFSv4 reads as free"
+echo "  - One run of clean syncs at a time in the cluster"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"

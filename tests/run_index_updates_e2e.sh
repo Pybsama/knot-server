@@ -48,6 +48,13 @@
 #      (knot#173, #71).
 #  AN. A file deleted by one sync and restored by a later one gets back the
 #      CALLS of the unchanged file that uses it (knot 1.33.0, knot#182).
+#  AV. A TypeScript function exported as default and imported under another
+#      name gets its caller, and items.push(x) on an array is not a call to
+#      the repository's own push (knot 1.36.0, #99).
+#  AW. On a server that allows clean syncs, app -> mid -> lib were built by an
+#      older knot, and the signatures of the methods called between them have
+#      changed: one request rebuilds the library, then each consumer, and the
+#      callers of the changed methods are listed (#100).
 
 set -e
 set -u
@@ -266,7 +273,8 @@ printf 'package qa.nest;\n\npublic class Outer extends OuterBase {\n    public s
 # knot 1.25.1 (knot#132, #56): models.Outer.Mid.Leaf(3) calls
 # Outer.Mid.Leaf.__init__, never that of the homonym Other.Mid.Leaf.
 # knot 1.26.0 (knot#138, #55): new Outer.Zeta().ping() binds as through a
-# variable of that type.
+# variable of that type. Since knot 1.36.0, `new` calls the class it creates
+# when it declares no constructor: the imported one here too.
 mkdir -p "$FIXTURE_DIR/nested-src/qa/alpha" "$FIXTURE_DIR/nested-src/qa/zed" "$FIXTURE_DIR/nested-src/py" \
     "$FIXTURE_DIR/nested-src/py132"
 printf 'package qa.alpha;\n\npublic class Outer {\n    public static class Zeta {\n        public int ping() {\n            return 2;\n        }\n\n        public int pong() {\n            return 3;\n        }\n    }\n}\n' \
@@ -306,11 +314,12 @@ member_types() {
     local edges=() name
     edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: 'ZetaUser'})-[:EXTENDS]->(t:Entity) RETURN collect(t.fqn)")")
     for name in use miss build via_module fresh; do
-        edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: '$name'})-[:CALLS]->(t:Entity) RETURN collect(t.fqn)")")
+        edges+=("$(neo4j_query_value "MATCH (:Entity {repo_name: '$NC_ID', name: '$name'})-[:CALLS]->(t:Entity)
+            WITH t.fqn AS fqn ORDER BY fqn RETURN collect(fqn)")")
     done
     (IFS='|'; echo "${edges[*]}")
 }
-MT_EXPECTED='["qa.zed.Outer.Zeta"]|["qa.zed.Outer.Zeta.ping"]|[]|["Outer.Worker.__init__"]|["Outer.Mid.Leaf.__init__"]|["qa.zed.Outer.Zeta.ping"]'
+MT_EXPECTED='["qa.zed.Outer.Zeta"]|["qa.zed.Outer.Zeta.ping"]|[]|["Outer.Worker.__init__"]|["Outer.Mid.Leaf.__init__"]|["qa.zed.Outer.Zeta","qa.zed.Outer.Zeta.ping"]'
 expect "$(nested_members)" = "$NC_EXPECTED" "clone: execute is Outer.Worker's, and super.run() calls WorkerBase.run"
 expect "$(member_types)" = "$MT_EXPECTED" "clone: Outer.Zeta is the imported one's, nested classes' calls reach their own __init__"
 expect "$(explored "$NC_ID" qa/nest/Outer.java execute)" -eq 1 "explore lists the nested method in its file"
@@ -695,6 +704,83 @@ else
     fail "the repository of the deleted file is indexed"
 fi
 
+# ── Test AV: a call goes to the method of the value it is made on (knot 1.36.0, #99) ──
+echo -e "\n${CYAN}Test AV: a default import gets its caller, and an array's push is not the repository's own${NC}"
+AV="$FIXTURE_DIR/tscalls"
+mkdir -p "$AV"
+printf 'export default function formatPrice(cents: number): string {\n  return String(cents);\n}\n' > "$AV/format.ts"
+printf 'export class JobStack {\n  push(job: number): number {\n    return job;\n  }\n}\n' > "$AV/stack.ts"
+printf 'import asPrice from "./format";\nimport { JobStack } from "./stack";\n\nexport function priceTotal(items: number[]): string {\n  items.push(1);\n  return asPrice(items.length);\n}\n\nexport function pushJob(stack: JobStack): number {\n  return stack.push(2);\n}\n' \
+    > "$AV/cart.ts"
+av_callers() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/tscalls/callers?entity=$1" | jq -r '[.calls[]?.name] | sort | join(",")'
+}
+if [ "$(register_repo "$AV")" = tscalls ] && wait_indexed tscalls; then
+    expect "$(av_callers formatPrice)" = priceTotal "the default import under another name is a call to it"
+    expect "$(av_callers JobStack.push)" = pushJob "only the call on a JobStack is a call to its push"
+else
+    fail "the TypeScript repository is indexed"
+fi
+
+# ── Test AW: one request rebuilds what an older knot built, in order (#100) ──
+echo -e "\n${CYAN}Test AW: the outdated repositories are clean-synced libraries first${NC}"
+expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/sync/outdated?repo=all")" = 403 \
+    "a server that does not allow clean syncs answers 403"
+AW_WS="$FIXTURE_DIR/ws-outdated"
+mkdir -p "$AW_WS"
+ln -s /tmp/fastembed_cache_shared "$AW_WS/fastembed_cache"
+# aw_tree <repo> <repo it depends on or ''> <Java source of its class>
+aw_tree() {
+    local class
+    class=$(sed -n 's/.*public class \([A-Za-z]*\).*/\1/p' <<<"$3")
+    mkdir -p "$FIXTURE_DIR/$1"
+    printf '<project><modelVersion>4.0.0</modelVersion><groupId>com.aw</groupId><artifactId>%s</artifactId><version>1.0.0</version>%s</project>\n' \
+        "$1" "${2:+<dependencies><dependency><groupId>com.aw</groupId><artifactId>$2</artifactId><version>1.0.0</version></dependency></dependencies>}" \
+        > "$FIXTURE_DIR/$1/pom.xml"
+    printf '%s\n' "$3" > "$FIXTURE_DIR/$1/$class.java"
+}
+aw_tree awlib '' 'package aw.lib; public class Lib { public static int libRun() { return 1; } }'
+aw_tree awmid awlib 'package aw.mid; import aw.lib.Lib; public class Mid { public static int midRun() { return Lib.libRun(); } }'
+aw_tree awapp awmid 'package aw.app; import aw.mid.Mid; public class App { public int appRun() { return Mid.midRun(); } }'
+if start_side_server $((SERVER_PORT + 15)) "$FIXTURE_DIR" "$AW_WS" "$SUITE_DIR/side-outdated.log" KNOT_SERVER_ALLOW_CLEAN_SYNC=true; then
+    # The registry has them in the order that would lose the calls.
+    for AW_REPO in awapp awmid awlib; do
+        register_repo "$FIXTURE_DIR/$AW_REPO" > /dev/null
+        wait_indexed "$AW_REPO" || fail "$AW_REPO is indexed"
+        set_rebuild_version "$AW_REPO" 1.0.0 "$AW_WS"
+    done
+    aw_tree awlib '' 'package aw.lib; public class Lib { public static int libRun(int n) { return n; } }'
+    aw_tree awmid awlib 'package aw.mid; import aw.lib.Lib; public class Mid { public static int midRun(int n) { return Lib.libRun(n); } }'
+    aw_tree awapp awmid 'package aw.app; import aw.mid.Mid; public class App { public int appRun() { return Mid.midRun(2); } }'
+    aw_states() {
+        jq -r '[.repositories[] | "\(.id):\(.state)"] | join(" ")'
+    }
+    AW_ASK="$BASE_URL/api/sync/outdated?repo=awapp,awlib,awmid"
+    expect "$(curl -s -X POST "$AW_ASK&dry_run=true" | aw_states)" = "awlib:waiting awmid:waiting awapp:waiting" \
+        "a dry run gives the libraries first"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/sync/outdated")" = 404 "and starts nothing"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$AW_ASK")" = 202 "the run is accepted"
+    for _ in $(seq 1 120); do
+        [ "$(curl -s "$BASE_URL/api/sync/outdated" | jq '.finished_at != null')" = true ] && break
+        sleep 1
+    done
+    expect "$(curl -s "$BASE_URL/api/sync/outdated" | aw_states)" = "awlib:done awmid:done awapp:done" "every rebuild is done"
+    expect "$(sed -n "s/.*'\(aw[a-z]*\)' is rebuilt with knot.*/\1/p" "$SERVER_LOG" | paste -sd ' ')" = "awlib awmid awapp" \
+        "in the order of their dependencies"
+    expect "$(curl -sf "$BASE_URL/api/repos" | jq -r '[.repositories[].last_full_rebuild_knot_version] | unique | join(" ")')" \
+        = "$(knot_lib_version)" "each records this knot version"
+    aw_callers() {
+        curl -sf --max-time 60 "$BASE_URL/api/callers?entity=$1" | jq -r '[.calls[]? | "\(.name)@\(.repo_name)"] | join(",")'
+    }
+    expect "$(aw_callers Lib.libRun)" = midRun@awmid "the changed method of the library has its caller"
+    expect "$(aw_callers Mid.midRun)" = appRun@awapp "so has that of the repository in between"
+    expect "$(curl -s -X POST "$AW_ASK" | aw_states)" = "awlib:skipped awmid:skipped awapp:skipped" \
+        "the same request again has nothing to rebuild"
+else
+    fail "the server for the outdated repositories starts"
+fi
+stop_side_server
+
 index_suite_summary "Index Updates" <<'VALIDATED'
   - A clean sync rebuilds the index on the checkout, and resumes after a restart
   - A clean sync of a library keeps its consumers' calls into it
@@ -707,4 +793,6 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - Callers of a Java annotation list the methods it is written on
   - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics
   - A file restored by a later sync gets its unchanged callers back
+  - A TypeScript call goes to the method of the value it is made on
+  - One request clean-syncs the outdated repositories, libraries before their consumers
 VALIDATED

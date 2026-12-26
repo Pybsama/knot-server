@@ -115,7 +115,7 @@ search_hits() {
 # register_repo <path> [branch]: registers file://<path>.
 register_repo() {
     local response id
-    response=$(curl -s -X POST "$BASE_URL/api/repos" -H 'Content-Type: application/json' \
+    response=$(curl -s --max-time 60 -X POST "$BASE_URL/api/repos" -H 'Content-Type: application/json' \
         -d "$(jq -n --arg url "file://$1" --arg branch "${2:-main}" '{url: $url, branch: $branch}')")
     id=$(jq -r '.id // empty' <<<"$response" 2>/dev/null)
     if [ -z "$id" ]; then
@@ -279,7 +279,7 @@ wait_status() {
 
 # Field $2 of repository $1.
 repo_field() {
-    curl -sf "$BASE_URL/api/repos/$1" | jq -r ".$2"
+    curl -sf --max-time 30 "$BASE_URL/api/repos/$1" | jq -r ".$2"
 }
 
 # seed_stale <repo>: an entity and a point named stale_ghost in repository

@@ -11,7 +11,8 @@
 #           an /mcp repo_name array scoped to two of three repositories
 # Group D — a library and a consumer that depends on it: what the overview of
 #           the consumer lists, and callers of what only the library declares,
-#           before and after the library, then the consumer, leaves the registry
+#           before and after the library, then the consumer, leaves the registry;
+#           and the overrides of an interface only the library declares
 # Regression guards pin the per-repo routes as unchanged.
 
 set -e
@@ -915,6 +916,21 @@ for ROUTE in "$BASE_URL/api/repos/$REPO_LIB_ID/search?q=verifyToken" \
         fail "D4 — ${ROUTE#"$BASE_URL"}: '$D4_GOT' (expected '$D4_EXPECTED')"
     fi
 done
+
+# ── D5: an interface of the library, implemented by the consumer (knot 1.36.0, knot#224, #99) ──
+echo -e "\n${CYAN}D5: callers of a library's interface method list its override and the call made through it${NC}"
+register_fixture repo_iface cross-repo-iface
+REPO_IFACE_ID="$REGISTERED_ID"
+register_fixture repo_impl cross-repo-impl
+REPO_IMPL_ID="$REGISTERED_ID"
+D5_EXPECTED="acceptsToken@$REPO_IMPL_ID openGate@$REPO_IMPL_ID"
+D5_GOT=$(curl -s "$BASE_URL/api/callers?entity=TokenCheck.acceptsToken" \
+    | jq -r '[.overridden_by, .calls] | map([.[]? | "\(.name)@\(.repo_name)"] | join(",")) | join(" ")')
+if [ "$D5_GOT" = "$D5_EXPECTED" ]; then
+    pass "D5 — $D5_GOT"
+else
+    fail "D5 — '$D5_GOT' (expected '$D5_EXPECTED')"
+fi
 
 # ── Summary ──────────────────────────────────────────────────
 echo ""
