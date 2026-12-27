@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [0.28.1] - 2026-12-27
+
+### Added
+- **The dry run of `POST /api/sync/outdated` tells which languages each repository holds** ([#104](https://github.com/raultov/knot-server/issues/104)): `extensions` counts the files of its last index by extension (`{"java": 120, "ts": 34}`, `null` when unknown), next to `last_full_rebuild_knot_version`. When an upgrade note names some languages only, the ids to send in `repo` can be picked from one answer. What is planned, and a run, do not change.
+- Objective-C entities have a category in `/graph`: classes and categories, protocols, and methods and properties show like those of the other languages.
+
+### Changed
+- **knot 1.38.0**, from 1.37.0 ([#103](https://github.com/raultov/knot-server/issues/103); [release notes](https://github.com/raultov/knot/releases/tag/v1.38.0)):
+  - Objective-C and Objective-C++ are indexed (knot#244): `.m`, `.mm` and the headers holding Objective-C. A method is named by its selector, `Motor::startWithSpeed:`.
+  - A C# type is no longer bound to one of the same name in TypeScript, Python or C++ (knot#245), nor a method that a JavaScript or TypeScript object lacks to that of another object of its file (knot#246). `p.store.open()`, on an object in a class field, has its caller in the file of the class too (knot#247).
+  - `/mcp` refuses a `repo_name` without a name (`""`, `[""]`), which searched every repository (knot#249).
+
+  Upgrade every node, then clean-sync the repositories holding JavaScript, TypeScript or C#, or headers with Objective-C. The upgrade note in the README picks them from the dry run.
+
+### Fixed
+- **`POST /api/sync/outdated` rebuilt a consumer before its library when a clean pass of the library had been cut short** ([#102](https://github.com/raultov/knot-server/issues/102)), and its calls into the library were lost. A clean pass now leaves the repository and its dependencies in the graph until they are written again. A repository the graph does not know, as 0.28.0 could leave one, goes before the others.
+- **Every sync failed once the remote had replaced the branch `rel` with the registered `rel/1.0`** ([#101](https://github.com/raultov/knot-server/issues/101)), or the reverse, and so with tags. A sync now deletes the refs of the checkout that are in the way.
+
+### Tests
+- Lifecycle e2e Tests AX and AY cover the call fixes of knot 1.38.0 and the extensions in a dry run, and Tests AA and AW a library whose clean pass was cut short. Test G26 covers Objective-C callers and graph nodes, and M9 a blank `repo_name`.
+
 ## [0.28.0] - 2026-12-26
 
 ### Added
