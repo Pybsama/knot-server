@@ -224,6 +224,35 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 > - A file that is too broken to parse no longer blocks the queue or empties the index. It is left
 >   out, and named in a warning of the `pipeline` service (`Skipping <path>: <reason>`), with the
 >   repository `indexed`.
+>
+> ⚠️ **Upgrading to v0.28.1 (knot 1.38.0) — Objective-C, and JavaScript, TypeScript and C# calls.**
+> - Upgrade every node of a cluster first: one still on 0.28.0 does not index the new files and
+>   writes the old edges. Then clean-sync the repositories holding JavaScript, TypeScript or C#, or
+>   headers (`.h`) with Objective-C, on a node running with `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. A
+>   plain sync adds the `.m` and `.mm` files, and gives the fixes only to the files it indexes again.
+> - One that skipped the rebuild of v0.28.0 (`last_full_rebuild_knot_version` older than `1.37.0`, or
+>   `null`) still needs it if it holds source code in any language. If that is most of them, use
+>   `repo=all`. Otherwise this picks both kinds, and those whose files are unknown. Look at `$ids`
+>   before the second request: `.h` files may be plain C or C++, which gains nothing.
+>
+>   ```bash
+>   ids=$(curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" | jq -r '
+>     [.repositories[] | select(.state != "skipped")
+>      | select(.extensions == null or .last_full_rebuild_knot_version != "1.37.0"
+>          or any(.extensions | keys[]; IN("js", "mjs", "cjs", "jsx", "ts", "tsx", "cts", "cs", "h")))
+>      | .id] | join(",")')
+>   echo "$ids"
+>   curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=$ids" | jq
+>   ```
+> - Objective-C classes, protocols, categories, methods and properties are entities, with callers. A
+>   method is named by its selector, so encode its `:` in a URL:
+>   `/api/repos/:id/callers?entity=Motor.startWithSpeed%3A`. The declarations of a C or C++ header
+>   holding Objective-C change kind and name.
+> - `callers` changes: a C# type is no longer taken for a class of the same name in another language,
+>   nor a method that a JavaScript or TypeScript object lacks for that of another object of its file.
+>   A call on an object in a class field (`p.store.open()`) is found in the file of the class too.
+> - `/mcp` answers with an error to a `repo_name` without a name (`""`, `[""]`), which used to search
+>   every repository. Leave it out, or send `null` or `"all"`, for that.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -478,8 +507,8 @@ note asks to rebuild many repositories. It needs `KNOT_SERVER_ALLOW_CLEAN_SYNC=t
 
 | Parameter | Description |
 |-----------|-------------|
-| `repo` | Required: the ids to look at, comma-separated, or `all`. An upgrade note may name some languages only, and the server cannot tell which repositories hold them. |
-| `dry_run` | `true` returns the plan (`200`) and requests nothing. |
+| `repo` | Required: the ids to look at, comma-separated, or `all`. An upgrade note may name some languages only: `dry_run` tells which repositories hold them. |
+| `dry_run` | `true` returns the plan (`200`) and requests nothing. It adds `extensions` and `last_full_rebuild_knot_version` to each repository. |
 
 ```bash
 curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" | jq   # the plan
@@ -498,8 +527,25 @@ with its `state`:
 | `failed` | Its job failed (`reason`), or a node with another knot version ran it |
 | `blocked` | Not requested: it depends, directly or not, on `blocked_by`, which failed or was skipped while outdated |
 
+To rebuild only the repositories an upgrade note concerns, pick their ids from the plan.
+`extensions` counts the files of the last index by extension, such as `{"java": 120, "ts": 34}`,
+or is `null` when unknown: the repository is not `indexed`, a job is queued or running, or its
+saved state cannot be read. This gives the ids of those that hold C#, or may:
+
+```bash
+curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" | jq -r '
+  [.repositories[] | select(.state != "skipped")
+   | select(.extensions == null or any(.extensions | keys[]; IN("cs"))) | .id] | join(",")'
+```
+
+- The counts are those of the last index, not of the source now. Extensions are in lower case, and
+  files without one, or that this knot version did not index yet, are not counted. A repository left
+  out stays outdated: a later request with `repo=all` rebuilds it.
 - The order comes from the dependencies declared in the manifests (`DEPENDS_ON`), also through
   registered repositories that were not asked for. Without Neo4j to read them, it answers `503`.
+  A repository the graph does not know (never indexed, or wiped by a job that did not end) goes
+  first, as the library it may be. If it depends on another one of the list, it may need a second
+  clean sync.
   `cycles` lists the repositories that depend on each other: no order is right for them, and one
   may need a second clean sync.
 - One run at a time in a cluster: another request answers `409` meanwhile. So does a server with
@@ -921,7 +967,7 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 | `400` + `code -32000` | The `MCP-Protocol-Version` header names a revision the server does not support; the message lists the supported ones. `initialize` is exempt: it negotiates the revision in its body. |
 | `200` + `error.code -32601` | Unknown method (e.g. `resources/list`). The seven tools live under `tools/*`. |
 | `200` + `error.code -32602` | A supported method with params that do not fit it, e.g. `tools/call` without `params.name`. |
-| `200` + `result.isError: true`, `Invalid 'repo_name': expected …` | An argument whose type the tool's `inputSchema` does not allow, e.g. a number or `[]` for `repo_name`, or `"ten"` for `max_results`. The tool did not run. |
+| `200` + `result.isError: true`, `Invalid 'repo_name': expected …` | An argument whose type the tool's `inputSchema` does not allow, e.g. a number or `[]` for `repo_name`, or `"ten"` for `max_results`. The tool did not run. The same goes for a `repo_name` without a name (`""`, `[""]`, `[" "]`): leave it out, or send `null` or `"all"`, for every repository. |
 | `404` on `/mcp` | `KNOT_SERVER_MCP_ENABLED=false` (the route is not mounted). |
 
 ### Statelessness — no sticky sessions required
@@ -1088,9 +1134,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, use the release tag in the URL (e.g. `v0.28.0`):
+For a specific version, use the release tag in the URL (e.g. `v0.28.1`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.28.0/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.28.1/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)
@@ -2118,7 +2164,7 @@ the file until it is restored, or deleted, and no job deletes an index on its ac
 
 ## 🗺️ Roadmap
 
-- Language support in the knot library: Java, Kotlin, JavaScript, TypeScript, Rust, Python, Groovy, C#, C/C++ and Varnish are indexed, with call resolution refined release by release (see knot's [CHANGELOG](https://github.com/raultov/knot/blob/master/CHANGELOG.md)). Go and Ruby are on knot's roadmap.
+- Language support in the knot library: Java, Kotlin, JavaScript, TypeScript, Rust, Python, Groovy, C#, C/C++, Objective-C and Varnish are indexed, with call resolution refined release by release (see knot's [CHANGELOG](https://github.com/raultov/knot/blob/master/CHANGELOG.md)). Go and Ruby are on knot's roadmap.
 - Implement language-based color coding in the `/graph` view to distinguish nodes by programming language.
 - Bind JavaScript and TypeScript calls through a package import or a path alias (`@/utils`) to the imported definition: since knot 1.27.0–1.28.0 calls through relative and renamed imports do, the rest still bind by name.
 - Add a dedicated `TypeScriptModule` entity kind for synthetic `<module>` entities generated by re-export-only files, with its own color and filter toggle in `/graph`.

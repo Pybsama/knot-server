@@ -1028,7 +1028,7 @@
       "request": {
         "method": "POST",
         "header": [],
-        "description": "Clean-sync, one at a time and libraries first, those of the repositories in `repo` (ids, or `all`) whose index an older knot built (issue #100). `dry_run=true` returns the plan and requests nothing; set it to `false` to start the run. Needs KNOT_SERVER_ALLOW_CLEAN_SYNC=true on the server: 403 otherwise. 409 while another run is active.",
+        "description": "Clean-sync, one at a time and libraries first, those of the repositories in `repo` (ids, or `all`) whose index an older knot built (issue #100). `dry_run=true` returns the plan and requests nothing, with the file extensions of each repository's last index (`extensions`, null when unknown) and its `last_full_rebuild_knot_version`, to choose the ids for `repo`; set it to `false` to start the run. Needs KNOT_SERVER_ALLOW_CLEAN_SYNC=true on the server: 403 otherwise. 409 while another run is active.",
         "url": {
           "raw": "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true",
           "protocol": "http",

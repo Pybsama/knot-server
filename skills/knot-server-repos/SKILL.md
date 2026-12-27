@@ -151,7 +151,18 @@ curl -sS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/sync/outdated?re
   | jq '{knot_version, repositories, cycles}'
 ```
 
-`repo` takes ids (`repo=a,b`) or `all`. Once the user confirms, send it without
+`repo` takes ids (`repo=a,b`) or `all`. When the upgrade note names some languages only,
+pick the ids from the plan (knot-server 0.28.1): `extensions` counts the files of each
+repository's last index (`{"java": 120, "ts": 34}`), and is `null` when unknown, so keep
+those too. `last_full_rebuild_knot_version` shows which ones also missed an earlier rebuild.
+
+```bash
+curl -sS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/sync/outdated?repo=all&dry_run=true" \
+  | jq -r '[.repositories[] | select(.state != "skipped")
+      | select(.extensions == null or any(.extensions | keys[]; IN("ts", "tsx"))) | .id] | join(",")'
+```
+
+Once the user confirms, send it without
 `dry_run` (`202`), then poll the **same node** until `finished_at` is set:
 
 ```bash
