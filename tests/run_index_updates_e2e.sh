@@ -11,7 +11,8 @@
 #      unset. On a fifth server that allows it: stale entities a plain sync
 #      leaves are gone, every file is rebuilt in both stores, the checkout
 #      stays and the webhook secret still works. A server killed after the
-#      clean pass deleted the index resumes the rebuild on restart. A clean
+#      clean pass deleted the index resumes the rebuild on restart, and the
+#      graph still knows the repository meanwhile (#102). A clean
 #      sync whose fetch fails (deleted branch) keeps the index and checkout
 #      and stays pending, and one without a checkout answers 409.
 #  AC. On the same server, a clean sync of a library keeps the consumer's
@@ -54,7 +55,14 @@
 #  AW. On a server that allows clean syncs, app -> mid -> lib were built by an
 #      older knot, and the signatures of the methods called between them have
 #      changed: one request rebuilds the library, then each consumer, and the
-#      callers of the changed methods are listed (#100).
+#      callers of the changed methods are listed (#100). A library the graph
+#      no longer knows goes before the others (#102).
+#  AX. A C# type is not the TypeScript class of its name, a method an imported
+#      object lacks is not its sibling's, and an object in a class field has
+#      its callers in the file of the class (knot 1.38.0, #103).
+#  AY. On the server of AW, a dry run gives the file extensions of each
+#      repository, a file without declarations included, and starts nothing
+#      (#104).
 
 set -e
 set -u
@@ -162,6 +170,8 @@ if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-c
         | "\(.status) \(.clean_generation != null) \(.last_full_rebuild_knot_version)"' \
         "$CLEAN_WS/repos.json")" = "indexing true null" \
         "the server was killed during the rebuild, which had forgotten the last full rebuild"
+    expect "$(neo4j_query_value "MATCH (r:Repository {name: 'cleanrepo'}) RETURN count(r)")" = 1 \
+        "the graph still knows the repository whose rebuild was cut short"
     if start_side_server "$CLEAN_PORT" "$FIXTURE_DIR" "$CLEAN_WS" "$SUITE_DIR/side-clean-2.log" \
         KNOT_SERVER_ALLOW_CLEAN_SYNC=true && wait_indexed cleanrepo "$BEFORE"; then
         pass "the restarted server completes the rebuild"
@@ -722,6 +732,29 @@ else
     fail "the TypeScript repository is indexed"
 fi
 
+# ── Test AX: what a call and a type are bound to (knot 1.38.0, #103) ──
+echo -e "\n${CYAN}Test AX: homonyms of another language or object get no call, and an object in a class field gets its own${NC}"
+AX="$FIXTURE_DIR/homonyms"
+mkdir -p "$AX"
+printf 'namespace Qa;\npublic class Usage { }\n' > "$AX/Usage.cs"
+printf 'using Qa;\nnamespace App;\nclass Use { void Make() { new Usage(); } }\n' > "$AX/Use.cs"
+printf 'export class Usage {}\n' > "$AX/usage.ts"
+printf 'export const lid = { close() {} };\nexport const door = { swing() {} };\n' > "$AX/parts.js"
+printf 'import { lid, door } from "./parts";\nfunction bad() { lid.swing(); }\nfunction good() { door.swing(); }\n' > "$AX/doors.js"
+printf 'class Page { store = { open() {} }; }\nfunction hit(p: Page) { p.store.open(); }\n' > "$AX/page.ts"
+ax_callers() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/homonyms/callers?entity=$1" |
+        jq -r '[.calls[]? | "\(.name)>\(.target_file_path)"] | sort | join(",")'
+}
+if [ "$(register_repo "$AX")" = homonyms ] && wait_indexed homonyms; then
+    expect "$(ax_callers Usage)" = "Make>Usage.cs" "a C# type is not the TypeScript class of the same name (knot#245)"
+    expect "$(ax_callers swing)" = "good>parts.js" "a method an object lacks is not that of its sibling (knot#246)"
+    expect "$(ax_callers Page.store.open)" = "hit>page.ts" \
+        "an object in a class field has its caller in the file of the class (knot#247)"
+else
+    fail "the repository of the homonyms is indexed"
+fi
+
 # ── Test AW: one request rebuilds what an older knot built, in order (#100) ──
 echo -e "\n${CYAN}Test AW: the outdated repositories are clean-synced libraries first${NC}"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/sync/outdated?repo=all")" = 403 \
@@ -776,6 +809,38 @@ if start_side_server $((SERVER_PORT + 15)) "$FIXTURE_DIR" "$AW_WS" "$SUITE_DIR/s
     expect "$(aw_callers Mid.midRun)" = appRun@awapp "so has that of the repository in between"
     expect "$(curl -s -X POST "$AW_ASK" | aw_states)" = "awlib:skipped awmid:skipped awapp:skipped" \
         "the same request again has nothing to rebuild"
+
+    # What a job that wiped the library and did not end leaves (#102).
+    for AW_REPO in awapp awmid awlib; do
+        set_rebuild_version "$AW_REPO" 1.0.0 "$AW_WS"
+    done
+    neo4j_query_value "MATCH (r:Repository {name: 'awlib'}) DETACH DELETE r RETURN count(*)" > /dev/null
+    expect "$(curl -s -X POST "$AW_ASK&dry_run=true" | aw_states)" = "awlib:waiting awmid:waiting awapp:waiting" \
+        "a library the graph does not know still goes first"
+
+    # ── Test AY: the file extensions of each repository in a dry run (#104) ──
+    echo -e "\n${CYAN}Test AY: a dry run gives the file extensions of each repository${NC}"
+    mkdir -p "$FIXTURE_DIR/aymixed/web" "$FIXTURE_DIR/ayjava"
+    printf 'public class Mixed { public int mixedRun() { return 1; } }\n' > "$FIXTURE_DIR/aymixed/Mixed.java"
+    printf '// Declares nothing.\n' > "$FIXTURE_DIR/aymixed/web/empty.ts"
+    printf 'public class Plain { public int plainRun() { return 1; } }\n' > "$FIXTURE_DIR/ayjava/Plain.java"
+    for AY_REPO in aymixed ayjava; do
+        register_repo "$FIXTURE_DIR/$AY_REPO" > /dev/null
+        wait_indexed "$AY_REPO" || fail "$AY_REPO is indexed"
+        set_rebuild_version "$AY_REPO" 1.0.0 "$AW_WS"
+    done
+    AY_RUN=$(curl -s "$BASE_URL/api/sync/outdated" | jq -r .run_id)
+    AY_PLAN=$(curl -s -X POST "$BASE_URL/api/sync/outdated?repo=aymixed,ayjava&dry_run=true")
+    expect "$(jq -r '[.repositories[] | "\(.id):\(.state):\(.last_full_rebuild_knot_version):\(.extensions | tojson)"] | sort | join(" ")' <<<"$AY_PLAN")" \
+        = 'ayjava:waiting:1.0.0:{"java":1} aymixed:waiting:1.0.0:{"java":1,"ts":1}' \
+        "both are waiting, and only one holds TypeScript"
+    # The example of the README.
+    expect "$(jq -r '[.repositories[] | select(.state != "skipped")
+        | select(.extensions == null or any(.extensions | keys[]; IN("ts", "js"))) | .id] | join(",")' <<<"$AY_PLAN")" \
+        = aymixed "the ids holding an extension can be picked from the plan"
+    expect "$(curl -s "$BASE_URL/api/sync/outdated" | jq -r "[.run_id == \"$AY_RUN\", any(.repositories[]; has(\"extensions\"))] | tojson")" \
+        = "[true,false]" "the dry run started nothing, and a run has no extensions"
+    expect "$(repo_field aymixed status) $(repo_field ayjava status)" = "indexed indexed" "nor did it request a job"
 else
     fail "the server for the outdated repositories starts"
 fi
@@ -794,5 +859,7 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics
   - A file restored by a later sync gets its unchanged callers back
   - A TypeScript call goes to the method of the value it is made on
+  - A call or a type is not bound to a homonym of another language or object
   - One request clean-syncs the outdated repositories, libraries before their consumers
+  - A dry run gives the file extensions of each repository
 VALIDATED

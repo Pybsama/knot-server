@@ -128,6 +128,8 @@ create_fixture_repo() {
     cp "$FIXTURE_DIR"/http_endpoints/*.java "$work_path/"
     # C# explicit interface implementation callers test (G25, knot 1.32.0, knot#172).
     cp "$FIXTURE_DIR"/csharp/*.cs "$work_path/"
+    # Objective-C kinds and callers (G26, knot 1.38.0, #103).
+    cp "$FIXTURE_DIR"/objc/*.[hm] "$work_path/"
 
     # Create a minimal README
     echo "# E2E Test Repository" > "$work_path/README.md"
@@ -769,6 +771,26 @@ if [ "$INDEXED_OK" = "true" ]; then
       echo -e "${RED}FAIL${NC}: IArchive.Save (status=$G25_ARCHIVE_CODE, calls=\"$G25_ARCHIVE_CALLS\", dispatched=\"$G25_ARCHIVE_DISPATCHED\"); IStore.Save (status=$G25_STORE_CODE, calls=\"$G25_STORE_CALLS\", dispatched=\"$G25_STORE_DISPATCHED\")"
       cat "$TMP/g25_archive.json"
       cat "$TMP/g25_store.json"
+      exit 1
+    fi
+
+    # ── Test G26: Objective-C ──
+    # Fixture: tests/fixtures/objc/ (knot 1.38.0, knot#244, #103).
+    echo -e "\n${CYAN}Test G26: Objective-C methods have callers, and its types are in the default graph${NC}"
+    G26_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g26_callers.json" \
+      "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=Motor.startWithSpeed%3A")
+    G26_CALLERS=$(jq -r '[.calls[]?.name] | unique | join(",")' "$TMP/g26_callers.json")
+    curl -s -o "$TMP/g26_graph.json" "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/graph"
+    G26_KINDS=$(jq -r '[.nodes[] | select(.kind | startswith("objc_")) | "\(.kind) \(.name)"] | sort | join(",")' "$TMP/g26_graph.json")
+    # A message between the methods of two classes, as an edge between them.
+    G26_EDGE=$(jq -r '([.nodes[] | select(.kind == "objc_class") | {key: .id, value: .name}] | from_entries) as $class
+      | [.edges[] | select(.type == "CALLS" and $class[.source] == "Car" and $class[.target] == "Motor")] | length' "$TMP/g26_graph.json")
+    if [ "$G26_CODE" = "200" ] && [ "$G26_CALLERS" = "drive,start" ] && [ "$G26_EDGE" = "1" ] \
+       && [ "$G26_KINDS" = "objc_category Motor(Boost),objc_class Car,objc_class Motor,objc_protocol Startable" ]; then
+      echo -e "${GREEN}PASS${NC}: Motor.startWithSpeed: <- drive, start; the overview has the classes, the category and the protocol, and Car calls Motor"
+    else
+      echo -e "${RED}FAIL${NC}: status=$G26_CODE, callers=\"$G26_CALLERS\", overview=\"$G26_KINDS\", Car->Motor edges=$G26_EDGE"
+      cat "$TMP/g26_callers.json"
       exit 1
     fi
 

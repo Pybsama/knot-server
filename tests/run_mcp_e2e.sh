@@ -17,7 +17,8 @@
 #        report the same TRUE total / shown count / truncated flag; an
 #        integral float or a huge integer limit is honoured (knot#130)
 #   M8 — Origin, MCP-Protocol-Version and invalid JSON-RPC messages
-#   M9 — an argument the tool's inputSchema does not allow is an error (#92)
+#   M9 — an argument the tool's inputSchema does not allow is an error (#92),
+#        and so is a repo_name without a name (knot 1.38.0, #103)
 #
 # The statelessness invariant (D2: no Mcp-Session-Id) is asserted on EVERY
 # response captured by this suite — both nodes, including the restarted node
@@ -623,6 +624,12 @@ m9_refused repo_name find_callers '{"entity_name":"greet","repo_name":{}}'
 m9_refused max_results search_hybrid_context '{"query":"greeting","max_results":"ten"}'
 m9_refused path list_files '{"path":7}'
 m9_refused query search_hybrid_context '{"query":42}'
+# knot refuses these, not the server: its wording is its own.
+for SCOPE in '""' '[""]' '[" "]' '[","]'; do
+    m9_call search_hybrid_context "{\"query\":\"greeting\",\"repo_name\":$SCOPE}"
+    assert_eq "$M9_GOT" "200 true" "M9: repo_name $SCOPE names no repository"
+    assert_not_contains "$M9_TEXT" "Greeter" "M9: repo_name $SCOPE reads nothing"
+done
 for SCOPE in null '["mcp-fixture"]'; do
     m9_call search_hybrid_context "{\"query\":\"greeting\",\"repo_name\":$SCOPE}"
     assert_eq "$M9_GOT" "200 false" "M9: repo_name $SCOPE is served"
@@ -648,7 +655,7 @@ echo "  - MCP/REST parity across nodes + identical output per node (M6)"
 echo "  - max_targets forwarding + same true total/truncation on both surfaces (M7)"
 echo "  - repo_name forms in tools/list, websiteUrl, integral-float and huge limits (M1/M2/M7)"
 echo "  - Origin check, MCP-Protocol-Version check and JSON-RPC error codes (M8)"
-echo "  - Arguments the inputSchema does not allow are refused by name (M9)"
+echo "  - Arguments the inputSchema does not allow are refused by name, and so is a blank repo_name (M9)"
 
 if [ "$FAILED" -gt 0 ]; then
     echo -e "\n${RED}Some tests FAILED${NC}"
