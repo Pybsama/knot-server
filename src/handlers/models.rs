@@ -315,6 +315,8 @@ pub const KIND_CATEGORY_CLASSES: &[&str] = &[
     "cpp_class",
     "c_struct",
     "cpp_namespace",
+    "objc_class",
+    "objc_category",
     "groovy_class",
     "groovy_enum",
     "csharp_class",
@@ -341,6 +343,7 @@ pub const KIND_CATEGORY_INTERFACES: &[&str] = &[
     "groovy_interface",
     "groovy_trait",
     "csharp_interface",
+    "objc_protocol",
 ];
 
 pub const KIND_CATEGORY_FUNCTIONS: &[&str] = &[
@@ -362,6 +365,8 @@ pub const KIND_CATEGORY_FUNCTIONS: &[&str] = &[
     "python_constant",
     "c_function",
     "cpp_method",
+    "objc_method",
+    "objc_property",
     "macro_definition",
     "scss_function",
     "scss_mixin",
@@ -586,6 +591,23 @@ mod tests {
                     || KIND_CATEGORY_FUNCTIONS.contains(k),
                 "{k} must belong to a kind category"
             );
+        }
+    }
+
+    /// Issue #103: the default overview shows the types, and `functions` the
+    /// members.
+    #[test]
+    fn every_objc_kind_is_categorised() {
+        use knot::models::EntityKind;
+        for (kind, category) in [
+            (EntityKind::ObjcClass, KIND_CATEGORY_CLASSES),
+            (EntityKind::ObjcCategory, KIND_CATEGORY_CLASSES),
+            (EntityKind::ObjcProtocol, KIND_CATEGORY_INTERFACES),
+            (EntityKind::ObjcMethod, KIND_CATEGORY_FUNCTIONS),
+            (EntityKind::ObjcProperty, KIND_CATEGORY_FUNCTIONS),
+        ] {
+            let kind = kind.to_string();
+            assert!(category.contains(&kind.as_str()), "{kind}");
         }
     }
 
