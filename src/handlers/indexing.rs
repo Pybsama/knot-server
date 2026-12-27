@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::handlers::models::*;
 use crate::handlers::scope::{ResolvedScope, registered_ids, scope_or_error, unknown_repos_error};
 use crate::models::AppState;
-use crate::rebuild::{RebuildRun, RunRefusal};
+use crate::rebuild::{RebuildRun, RepoDependencies, RunRefusal};
 
 #[utoipa::path(
     post,
@@ -76,7 +76,7 @@ pub async fn sync_outdated_handler(
 ) -> Result<Response, HandlerError> {
     check_clean_sync_allowed(&state)?;
     let selected = selected_repos(&state, params.repo.as_deref())?;
-    let edges = registered_dependencies(&state).await.map_err(|reason| {
+    let dependencies = registered_dependencies(&state).await.map_err(|reason| {
         error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
@@ -86,10 +86,10 @@ pub async fn sync_outdated_handler(
         )
     })?;
     let (code, run) = if params.dry_run {
-        let plan = crate::rebuild::plan(&state, &selected, &edges);
+        let plan = crate::rebuild::plan(&state, &selected, &dependencies);
         (StatusCode::OK, plan)
     } else {
-        let run = crate::rebuild::start(&state, &selected, &edges);
+        let run = crate::rebuild::start(&state, &selected, &dependencies);
         (StatusCode::ACCEPTED, run)
     };
     match run {
@@ -143,12 +143,19 @@ fn selected_repos(state: &AppState, raw: Option<&str>) -> Result<Vec<String>, Ha
 
 /// The dependencies between the registered repositories, or why Neo4j does
 /// not tell them.
-async fn registered_dependencies(state: &AppState) -> Result<Vec<(String, String)>, String> {
+async fn registered_dependencies(state: &AppState) -> Result<RepoDependencies, String> {
+    use crate::handlers::repo_graph::{depends_on_edges, repositories_with_node};
     let graph = neo4rs::Graph::new(&state.neo4j_uri, &state.neo4j_user, &state.neo4j_password)
         .map_err(|e| e.to_string())?;
-    let edges = crate::handlers::repo_graph::depends_on_edges(&graph, registered_ids(state));
-    match tokio::time::timeout(DEPENDENCIES_TIMEOUT, edges).await {
-        Ok(edges) => edges.map_err(|e| e.to_string()),
+    let ids = registered_ids(state);
+    let read = async {
+        let edges = depends_on_edges(&graph, ids.clone()).await?;
+        let known = repositories_with_node(&graph, ids.clone()).await?;
+        let unknown = ids.into_iter().filter(|id| !known.contains(id)).collect();
+        Ok::<_, neo4rs::Error>(RepoDependencies { edges, unknown })
+    };
+    match tokio::time::timeout(DEPENDENCIES_TIMEOUT, read).await {
+        Ok(dependencies) => dependencies.map_err(|e| e.to_string()),
         Err(_) => Err(format!(
             "no answer within {}s",
             DEPENDENCIES_TIMEOUT.as_secs()

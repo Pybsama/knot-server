@@ -772,30 +772,25 @@ pub(crate) fn clean_plan(repo: &RepoEntry, has_checkout: bool) -> Result<plan::J
 }
 
 /// Start a clean pass (issue #44), once the fetch has succeeded: delete the
-/// repository's saved state and its `:Repository` node, and index every file
-/// from an empty state. The state goes first, so that whatever fails next,
-/// the next run indexes every file. The checkout and `last_indexed` stay, so
-/// a job failing from here on leaves the repository in `error` with its
-/// checkout, and its clean sync pending for the next job. The knot version
-/// of the last rebuild is forgotten first (issue #51).
+/// repository's saved state, and index every file from an empty one, whatever
+/// fails next. The checkout and `last_indexed` stay, so a job failing from
+/// here on leaves the repository in `error` with its checkout, and its clean
+/// sync pending for the next job. The knot version of the last rebuild is
+/// forgotten first (issue #51).
 ///
 /// The entities and points are left to knot's clean run (`clean = true`),
 /// which keeps the edges other repositories hold into them through its wipe
 /// (knot 1.25.0, #54), and fails before ingesting anything when that wipe
-/// fails, as this pass must (#44).
-async fn start_clean_pass(
+/// fails, as this pass must (#44). So are the `:Repository` node and its
+/// `DEPENDS_ON` edges, which that run brings up to date: until then, and when
+/// the pass is cut short, they tell which repositories to rebuild after this
+/// one (issue #102).
+fn start_clean_pass(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
 ) -> anyhow::Result<knot::pipeline::state::IndexState> {
-    use anyhow::Context as _;
-    use knot::db::graph::DeleteExt as _;
     forget_full_rebuild(state, repo)?;
     knot::pipeline::state::IndexState::discard(&repo.local_path)?;
-    state
-        .graph_db
-        .delete_repository(&repo.id)
-        .await
-        .context("clean pass: deleting the repository's :Repository node")?;
     tracing::info!(
         "Worker: clean pass for '{}': saved state deleted, rebuilding the index from every file",
         repo.id
@@ -957,7 +952,7 @@ async fn run_locked_job(
     let mut knot_cfg = build_knot_config(repo, state);
     knot_cfg.clean = clean;
     let mut index_state = if clean {
-        start_clean_pass(state, repo).await?
+        start_clean_pass(state, repo)?
     } else {
         // Without a clean pass, a repository whose on-disk state was written
         // by another embedding model fails the job with an actionable error
@@ -2461,8 +2456,8 @@ mod tests {
 
     /// Issue #44: a clean pass fetches the existing checkout, and only then
     /// deletes the saved state and the index. A delete that fails (no
-    /// databases here) fails the job before any ingestion, which keeps the
-    /// checkout and the pending clean sync, and records no rebuild (#51).
+    /// databases here) fails knot's run before it parses a file, which keeps
+    /// the checkout and the pending clean sync, and records no rebuild (#51).
     #[tokio::test]
     async fn test_clean_pass_fetches_then_starts_from_no_state() {
         let dir = TempDir::new().unwrap();
@@ -2484,19 +2479,9 @@ mod tests {
 
         let error = process_repository(&repo, &state, &pull("cleanok"))
             .await
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("clean pass: deleting the repository's :Repository node"),
-            "a failed delete fails the job: {error:#}"
-        );
-        assert!(
-            !state
-                .progress_trackers
-                .lock()
-                .unwrap()
-                .contains_key("cleanok"),
-            "the pipeline never started"
-        );
+            .expect_err("a failed delete fails the job");
+        let progress = state.progress_trackers.lock().unwrap()["cleanok"].snapshot();
+        assert_eq!(progress.total_files, 0, "nothing was to be parsed yet");
         assert!(local.join("new.py").exists(), "the checkout was fetched");
         assert!(
             !local.join(".knot").join("index_state.json").exists(),

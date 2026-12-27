@@ -93,6 +93,20 @@ pub(crate) async fn depends_on_edges(
     Ok(edges)
 }
 
+/// Those of the repositories `names` that have a `:Repository` node.
+pub(crate) async fn repositories_with_node(
+    graph: &Graph,
+    names: Vec<String>,
+) -> Result<HashSet<String>, neo4rs::Error> {
+    let nodes = "MATCH (r:Repository) WHERE r.name IN $names RETURN r.name AS name";
+    let mut rows = graph.execute(query(nodes).param("names", names)).await?;
+    let mut found = HashSet::new();
+    while let Some(row) = rows.next().await? {
+        found.extend(row.get::<String>("name").ok());
+    }
+    Ok(found)
+}
+
 pub struct RawRepoNode {
     pub name: String,
     pub build_system: Option<String>,

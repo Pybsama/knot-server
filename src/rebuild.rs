@@ -7,7 +7,7 @@
 //! lock of the workspace so that no other node starts one, and requests one
 //! clean sync at a time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -110,6 +110,18 @@ impl LastRun {
             repo.state = state;
         }
     }
+}
+
+/// What the graph tells of the dependencies between the registered
+/// repositories.
+#[derive(Debug, Default)]
+pub struct RepoDependencies {
+    /// From a repository to one it depends on.
+    pub edges: Vec<(String, String)>,
+    /// The repositories without a `:Repository` node, which holds the edges:
+    /// never indexed, or wiped by a job that did not end. That they have no
+    /// edge says nothing of what depends on them (issue #102).
+    pub unknown: HashSet<String>,
 }
 
 /// Which repositories need which others, directly or not.
@@ -219,16 +231,20 @@ fn current_version() -> Result<Version, RunRefusal> {
         .ok_or_else(|| RunRefusal::Failed("The knot version of this server is unknown".to_string()))
 }
 
-/// What a run of `selected` would do now, given the `edges` between the
+/// What a run of `selected` would do now, given what the graph tells of the
 /// registered repositories.
 pub fn plan(
     state: &AppState,
     selected: &[String],
-    edges: &[(String, String)],
+    known: &RepoDependencies,
 ) -> Result<RebuildRun, RunRefusal> {
     let current = current_version()?;
-    let repos = state.registry.list();
-    let dependencies = Dependencies::new(repos.iter().map(|r| r.id.clone()).collect(), edges);
+    let mut repos = state.registry.list();
+    // First, as the libraries they may be: a consumer rebuilt before its
+    // library can lose its calls into it, and nothing shows it afterwards.
+    repos.sort_by_key(|repo| !known.unknown.contains(&repo.id));
+    let ids = repos.iter().map(|r| r.id.clone()).collect();
+    let dependencies = Dependencies::new(ids, &known.edges);
     Ok(plan_of(state, &repos, selected, &dependencies, &current))
 }
 
@@ -293,7 +309,7 @@ fn plan_of(
 pub fn start(
     state: &Arc<AppState>,
     selected: &[String],
-    edges: &[(String, String)],
+    known: &RepoDependencies,
 ) -> Result<RebuildRun, RunRefusal> {
     if state.job_tx.max_capacity() < RUN_SLOTS {
         return Err(RunRefusal::Conflict(
@@ -320,7 +336,7 @@ pub fn start(
             RunRefusal::Conflict("A run is active on another node of the cluster".to_string())
         })?;
 
-    let mut planned = plan(state, selected, edges)?;
+    let mut planned = plan(state, selected, known)?;
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -332,7 +348,7 @@ pub fn start(
     let ids = state.registry.list().into_iter().map(|r| r.id).collect();
     let run = ActiveRun {
         state: Arc::clone(state),
-        dependencies: Dependencies::new(ids, edges),
+        dependencies: Dependencies::new(ids, &known.edges),
         version,
         _lock: lock,
     };
@@ -532,11 +548,15 @@ mod tests {
 
     const OLD: Option<&str> = Some("1.0.0");
 
-    fn edges(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
+    fn edges(pairs: &[(&str, &str)]) -> RepoDependencies {
+        let edges = pairs
             .iter()
             .map(|(consumer, library)| (consumer.to_string(), library.to_string()))
-            .collect()
+            .collect();
+        RepoDependencies {
+            edges,
+            ..Default::default()
+        }
     }
 
     fn names(ids: &str) -> Vec<String> {
@@ -545,7 +565,7 @@ mod tests {
 
     /// `ids` in the order they are rebuilt.
     fn ordered(ids: &str, pairs: &[(&str, &str)]) -> String {
-        let dependencies = Dependencies::new(names(ids), &edges(pairs));
+        let dependencies = Dependencies::new(names(ids), &edges(pairs).edges);
         let order = dependencies.order().into_iter();
         let ids: Vec<&str> = order.map(|at| dependencies.ids[at].as_str()).collect();
         ids.join(" ")
@@ -648,6 +668,23 @@ mod tests {
         assert!(state.last_rebuild_run.get().is_none());
     }
 
+    /// Issue #102: a repository the graph has no node of may be the library
+    /// of any other, so it goes before them, whatever the registry's order.
+    #[tokio::test]
+    async fn test_a_repository_the_graph_does_not_know_goes_first() {
+        let dir = TempDir::new().unwrap();
+        let (state, _jobs) = state_with(&dir, "app shop base lib").await;
+        let mut known = edges(&[("shop", "base")]);
+        let ordered = |known: &RepoDependencies| {
+            let run = plan(&state, &names("app shop base lib"), known).unwrap();
+            let ids: Vec<String> = run.repositories.into_iter().map(|repo| repo.id).collect();
+            ids.join(" ")
+        };
+        assert_eq!(ordered(&known), "app base lib shop");
+        known.unknown.insert("lib".to_string());
+        assert_eq!(ordered(&known), "lib app base shop");
+    }
+
     /// Run the next job as the worker would. `succeed`: whether it does.
     async fn run_job(state: &AppState, jobs: &mut Receiver<IndexJob>, succeed: bool) -> String {
         let job = jobs.recv().await.unwrap();
@@ -724,7 +761,7 @@ mod tests {
         for id in ["a", "b", "c"] {
             state.job_tx.try_send(other(id)).unwrap();
         }
-        start(&state, &names("app"), &[]).unwrap();
+        start(&state, &names("app"), &edges(&[])).unwrap();
         tokio::time::sleep(POLL_INTERVAL * 5).await;
         assert_eq!(state.job_tx.capacity(), 1, "nothing requested");
         assert_eq!(
@@ -758,11 +795,11 @@ mod tests {
     async fn test_a_second_run_is_refused() {
         let dir = TempDir::new().unwrap();
         let (state, _jobs) = state_with(&dir, "app").await;
-        let refused = |state: &Arc<AppState>| match start(state, &names("app"), &[]) {
+        let refused = |state: &Arc<AppState>| match start(state, &names("app"), &edges(&[])) {
             Err(RunRefusal::Conflict(reason)) => reason,
             other => panic!("{other:?}"),
         };
-        start(&state, &names("app"), &[]).unwrap();
+        start(&state, &names("app"), &edges(&[])).unwrap();
         assert!(refused(&state).contains("on this node"));
         let (peer, _peer_jobs) = create_test_state_with_capacity(dir.path(), 4).await;
         assert!(refused(&peer).contains("another node"));
