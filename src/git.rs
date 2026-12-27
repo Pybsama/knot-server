@@ -216,13 +216,16 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
 
     tracing::info!("Pulling {} at {}", repo.id, repo.local_path);
 
-    // Neither in the checkout: a registration changed the branch and its
-    // clone failed. The remote tells what the new one is.
-    let kind = match tracked_kind_of(repo).await {
-        Some(kind) => kind,
-        None => remote_kind(repo).await?,
+    let tracked = match tracked_kind_of(repo).await {
+        Some(kind) => TrackedRef::of(kind, &repo.branch),
+        // Neither in the checkout: a registration changed the branch and its
+        // clone failed. The remote tells what the new one is.
+        None => {
+            let tracked = TrackedRef::of(remote_kind(repo).await?, &repo.branch);
+            remove_refs_in_the_way(local_path, &tracked.local_ref).await?;
+            tracked
+        }
     };
-    let tracked = TrackedRef::of(kind, &repo.branch);
 
     // Without the tags git follows by itself: nobody reads them, and one the
     // checkout cannot store fails the whole fetch, such as `v1/rc1` where the
@@ -244,6 +247,39 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
 
     tracing::info!("Pull of {} completed", repo.id);
     Ok(())
+}
+
+/// Remove the refs of `clone` that git cannot store next to `wanted`, which
+/// the remote has: `origin/rel` and `origin/rel/1.0` exclude each other, as do
+/// the tags `v1` and `v1/rc1`. No remote has both, so those the clone still
+/// holds are gone from it, and every fetch of `wanted` would fail on them
+/// (issue #101).
+async fn remove_refs_in_the_way(clone: &Path, wanted: &str) -> anyhow::Result<()> {
+    let git_dir = clone.join(".git");
+    let list = ["for-each-ref", "--format=%(refname)"];
+    let listed = read_git_dir(&git_dir, &list).await?.unwrap_or_default();
+    for stale in listed
+        .lines()
+        .filter(|held| exclude_each_other(held, wanted))
+    {
+        // `origin/HEAD` names another ref, which is not the one to delete.
+        let delete = ["update-ref", "--no-deref", "-d", stale];
+        read_git_dir(&git_dir, &delete)
+            .await?
+            .with_context(|| format!("cannot delete {stale}, which is in the way of {wanted}"))?;
+        tracing::info!("Deleted {stale}, gone from the remote and in the way of {wanted}");
+    }
+    Ok(())
+}
+
+/// Whether one of two refs lies below the other, as a file and a directory of
+/// the same name would.
+fn exclude_each_other(one: &str, other: &str) -> bool {
+    let is_below = |name: &str, parent: &str| {
+        name.strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    is_below(one, other) || is_below(other, one)
 }
 
 /// Remove the `.git/index.lock` of a git killed while it wrote the checkout,
@@ -919,6 +955,71 @@ mod tests {
             checkout_revision(&repo.local_path).await.unwrap(),
             remote_revision(&repo).await.unwrap()
         );
+    }
+
+    /// Issue #101: a branch or a tag is fetched although the checkout holds
+    /// one the remote has replaced with it, above or below it. The refs next
+    /// to it stay.
+    #[tokio::test]
+    async fn test_git_pull_replaces_a_ref_in_the_way_of_the_tracked_one() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        for (at, (namespace, held, wanted, beside)) in [
+            ("heads", "rel", "rel/1.0", "rel-beside"),
+            ("heads", "dev/a/b", "dev", "dev-beside"),
+            ("tags", "v1", "v1/rc1", "v1-beside"),
+            ("tags", "v2/rc1", "v2", "v2-beside"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let held = format!("refs/{namespace}/{held}");
+            let beside = format!("refs/{namespace}/{beside}");
+            let refspecs = [&held, &beside].map(|name| format!("HEAD:{name}"));
+            git(&work, &["push", "-q", "origin", &refspecs[0], &refspecs[1]]);
+            let clone = dir.path().join(format!("cloned-{at}"));
+            let mut repo = create_test_repo_entry("r", bare_url.clone(), &clone);
+            run_git_clone(&repo).await.unwrap();
+
+            // Registered on it before the remote has it: nothing is deleted.
+            repo.branch = wanted.into();
+            let missing = run_git_pull(&repo).await.expect_err(wanted).to_string();
+            assert!(missing.contains("not found"), "{missing}");
+            let stored = |name: &str| name.replace("refs/heads/", "refs/remotes/origin/");
+            assert!(has_ref(&clone, &stored(&held)), "{held}");
+
+            git(&work, &["push", "-q", "origin", &format!(":{held}")]);
+            git(&work, &["commit", "-q", "--allow-empty", "-m", wanted]);
+            let refspec = format!("HEAD:refs/{namespace}/{wanted}");
+            git(&work, &["push", "-q", "origin", &refspec]);
+            for _ in 0..2 {
+                run_git_pull(&repo).await.unwrap();
+                assert_eq!(
+                    checkout_revision(&repo.local_path).await.unwrap(),
+                    remote_revision(&repo).await.unwrap(),
+                    "{wanted}"
+                );
+            }
+            assert!(!has_ref(&clone, &stored(&held)), "{held}");
+            assert!(has_ref(&clone, &stored(&beside)), "{beside}");
+        }
+    }
+
+    #[test]
+    fn test_only_a_ref_above_or_below_another_excludes_it() {
+        let wanted = "refs/remotes/origin/rel/1.0";
+        for (held, excluded) in [
+            ("refs/remotes/origin/rel", true),
+            ("refs/remotes/origin/rel/1.0/fix", true),
+            (wanted, false),
+            ("refs/remotes/origin/rel/1", false),
+            ("refs/remotes/origin/rel/1.0.1", false),
+            ("refs/remotes/origin/re", false),
+            ("refs/tags/rel", false),
+        ] {
+            assert_eq!(exclude_each_other(held, wanted), excluded, "{held}");
+        }
     }
 
     /// Issue #84: a branch that only matches as a pattern does not exist, for
