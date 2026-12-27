@@ -2,7 +2,7 @@ mod plan;
 mod state;
 
 pub(crate) use plan::{GitAction, decide_job_plan, should_wipe_on_failure};
-pub(crate) use state::{StateSource, load_index_state_with_recovery};
+pub(crate) use state::{StateSource, indexed_extensions, load_index_state_with_recovery};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

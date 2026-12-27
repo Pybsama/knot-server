@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,6 +63,29 @@ pub(crate) fn load_index_state_with_recovery(
     }
 }
 
+/// How many files of each extension, in lower case, the saved state of the
+/// repository at `repo_path` holds (issue #104), those without one left out.
+/// `None` when there is no such file or it does not parse. It only reads:
+/// [`load_index_state_with_recovery`] can delete the file, and knot takes a
+/// corrupt one for an empty state.
+pub(crate) fn indexed_extensions(repo_path: &str) -> Option<BTreeMap<String, u64>> {
+    #[derive(serde::Deserialize)]
+    struct SavedState {
+        file_hashes: HashMap<String, serde::de::IgnoredAny>,
+    }
+    let state_file = Path::new(repo_path).join(".knot").join("index_state.json");
+    let content = std::fs::read(state_file).ok()?;
+    let state: SavedState = serde_json::from_slice(&content).ok()?;
+    let mut counts = BTreeMap::new();
+    for file in state.file_hashes.keys() {
+        if let Some(extension) = Path::new(file).extension() {
+            let extension = extension.to_string_lossy().to_lowercase();
+            *counts.entry(extension).or_insert(0) += 1;
+        }
+    }
+    Some(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +118,44 @@ mod tests {
             other => panic!("expected LoadedOk, got {other:?}"),
         }
         assert_eq!(loaded.state.file_hashes.len(), 2);
+    }
+
+    /// Issue #104. The state is written by knot's own `save`, so that a knot
+    /// that changes its format fails here.
+    #[test]
+    fn test_indexed_extensions_counts_the_files_of_the_saved_state() {
+        let dir = TempDir::new().unwrap();
+        let repo_path = dir.path().to_str().unwrap();
+        assert_eq!(indexed_extensions(repo_path), None, "no state");
+
+        let mut state = knot::pipeline::state::IndexState::default();
+        state.save(repo_path).unwrap();
+        assert_eq!(indexed_extensions(repo_path), Some(BTreeMap::new()));
+
+        for file in [
+            "src/A.java",
+            "B.JAVA",
+            "web/x.test.ts",
+            "Dockerfile",
+            ".env",
+        ] {
+            state.file_hashes.insert(file.into(), "h".into());
+        }
+        state.save(repo_path).unwrap();
+        let expected = BTreeMap::from([("java".to_string(), 2), ("ts".to_string(), 1)]);
+        assert_eq!(indexed_extensions(repo_path), Some(expected));
+    }
+
+    #[test]
+    fn test_indexed_extensions_of_a_corrupt_state_are_unknown() {
+        let dir = TempDir::new().unwrap();
+        let state_file = dir.path().join(".knot").join("index_state.json");
+        std::fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        for raw in [r#"{"version":7,"file_hashes":{"a.ts":"#, r#"{"version":7}"#] {
+            std::fs::write(&state_file, raw).unwrap();
+            assert_eq!(indexed_extensions(dir.path().to_str().unwrap()), None);
+            assert_eq!(std::fs::read_to_string(&state_file).unwrap(), raw);
+        }
     }
 
     #[test]

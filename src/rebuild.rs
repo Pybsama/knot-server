@@ -7,7 +7,7 @@
 //! lock of the workspace so that no other node starts one, and requests one
 //! clean sync at a time.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -63,6 +63,24 @@ pub struct RebuildRepo {
     pub id: String,
     #[serde(flatten)]
     pub state: RebuildState,
+    /// In a plan only.
+    #[serde(flatten)]
+    pub index: Option<LastIndex>,
+}
+
+/// What a plan tells of the last index of a repository, to choose the ones an
+/// upgrade concerns (issue #104).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct LastIndex {
+    /// How many files of each extension it holds, in lower case. Files
+    /// without one are left out. `null` when unknown: the repository is not
+    /// `indexed`, has a job queued or running, or its saved state cannot be
+    /// read.
+    #[schema(example = json!({"java": 120, "ts": 34}))]
+    pub extensions: Option<BTreeMap<String, u64>>,
+    /// As in `GET /api/repos`: the knot version that last rebuilt the index
+    /// from scratch, `null` when unknown.
+    pub last_full_rebuild_knot_version: Option<String>,
 }
 
 /// A run, or the plan of one (`dry_run`).
@@ -233,7 +251,7 @@ fn current_version() -> Result<Version, RunRefusal> {
 
 /// What a run of `selected` would do now, given what the graph tells of the
 /// registered repositories.
-pub fn plan(
+fn plan(
     state: &AppState,
     selected: &[String],
     known: &RepoDependencies,
@@ -246,6 +264,41 @@ pub fn plan(
     let ids = repos.iter().map(|r| r.id.clone()).collect();
     let dependencies = Dependencies::new(ids, &known.edges);
     Ok(plan_of(state, &repos, selected, &dependencies, &current))
+}
+
+/// The plan of a run of `selected`, with the last index of each repository.
+pub async fn describe_plan(
+    state: &Arc<AppState>,
+    selected: &[String],
+    known: &RepoDependencies,
+) -> Result<RebuildRun, RunRefusal> {
+    let mut planned = plan(state, selected, known)?;
+    let state = Arc::clone(state);
+    // A file to read for each repository, possibly on NFS.
+    let described = tokio::task::spawn_blocking(move || {
+        let repos = state.registry.list();
+        for planned in &mut planned.repositories {
+            let repo = repos.iter().find(|repo| repo.id == planned.id);
+            planned.index = repo.map(|repo| last_index(&state, repo));
+        }
+        planned
+    });
+    described
+        .await
+        .map_err(|e| RunRefusal::Failed(format!("Cannot describe the plan: {e}")))
+}
+
+fn last_index(state: &AppState, repo: &RepoEntry) -> LastIndex {
+    let workspace = Path::new(&state.workspace_dir);
+    // A job may be writing the state of a repository that is not idle.
+    let readable = crate::change_check::is_idle(repo, workspace)
+        && crate::models::validate_repo_dir(&state.workspace_dir, repo).is_ok();
+    LastIndex {
+        extensions: readable
+            .then(|| crate::worker::indexed_extensions(&repo.local_path))
+            .flatten(),
+        last_full_rebuild_knot_version: repo.last_full_rebuild_knot_version.clone(),
+    }
 }
 
 fn plan_of(
@@ -288,6 +341,7 @@ fn plan_of(
         repositories.push(RebuildRepo {
             id: id.clone(),
             state,
+            index: None,
         });
     }
     RebuildRun {
@@ -683,6 +737,55 @@ mod tests {
         assert_eq!(ordered(&known), "app base lib shop");
         known.unknown.insert("lib".to_string());
         assert_eq!(ordered(&known), "lib app base shop");
+    }
+
+    /// Issue #104: a plan tells what the last index of each repository holds,
+    /// and `null` where nothing does. The answers about a run do not.
+    #[tokio::test]
+    async fn test_a_plan_tells_the_extensions_of_each_repository() {
+        let dir = TempDir::new().unwrap();
+        let (state, _jobs) = state_with(&dir, "web busy corrupt bare").await;
+        let mut saved = knot::pipeline::state::IndexState::default();
+        saved.file_hashes.insert("src/a.ts".into(), "h".into());
+        for id in ["web", "busy"] {
+            saved.save(&dir.path().join(id).to_string_lossy()).unwrap();
+        }
+        let corrupt = dir.path().join("corrupt").join(".knot");
+        std::fs::create_dir(&corrupt).unwrap();
+        std::fs::write(corrupt.join("index_state.json"), "{").unwrap();
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .request_job("busy", JobKind::Pull)
+            .unwrap();
+
+        let selected = names("web busy corrupt bare");
+        let known = RepoDependencies::default();
+        let run = describe_plan(&state, &selected, &known).await.unwrap();
+        let answer = serde_json::to_value(&run.repositories).unwrap();
+        let of = |id: &str, extensions: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "state": "waiting", "extensions": extensions,
+                "last_full_rebuild_knot_version": "1.0.0",
+            })
+        };
+        let unknown = serde_json::Value::Null;
+        assert_eq!(
+            answer,
+            serde_json::json!([
+                of("web", serde_json::json!({"ts": 1})),
+                of("busy", unknown.clone()),
+                of("corrupt", unknown.clone()),
+                of("bare", unknown),
+            ])
+        );
+
+        let started = start(&state, &names("web"), &known).unwrap();
+        assert_eq!(
+            serde_json::to_value(&started.repositories).unwrap(),
+            serde_json::json!([{"id": "web", "state": "waiting"}])
+        );
     }
 
     /// Run the next job as the worker would. `succeed`: whether it does.

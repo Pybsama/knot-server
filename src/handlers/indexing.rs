@@ -68,7 +68,7 @@ const DEPENDENCIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
         (status = 409, description = "A run is active, on this node or another, or the job queue holds a single job", body = ErrorResponse),
         (status = 503, description = "Neo4j does not say which repositories depend on which", body = ErrorResponse),
     ),
-    description = "Clean-sync, one at a time, those of the repositories in `repo` whose index an older knot than this server's built (`last_full_rebuild_knot_version` older or null), each library before the repositories depending on it, as an upgrade note may ask. The order comes from the dependencies their manifests declare. A repository that is not outdated, or has no checkout to rebuild from, is `skipped` with the reason. When a library fails, or is skipped while outdated, those depending on it are `blocked` and the others go on. `cycles` lists the repositories that depend on each other, for which no order is right. The run lives in the memory of the node that accepted it: if that node stops, the rest is not requested, and the same request goes on with what is left. `dry_run=true` returns the plan and requests nothing. Allowed by `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.",
+    description = "Clean-sync, one at a time, those of the repositories in `repo` whose index an older knot than this server's built (`last_full_rebuild_knot_version` older or null), each library before the repositories depending on it, as an upgrade note may ask. The order comes from the dependencies their manifests declare. A repository that is not outdated, or has no checkout to rebuild from, is `skipped` with the reason. When a library fails, or is skipped while outdated, those depending on it are `blocked` and the others go on. `cycles` lists the repositories that depend on each other, for which no order is right. The run lives in the memory of the node that accepted it: if that node stops, the rest is not requested, and the same request goes on with what is left. `dry_run=true` returns the plan and requests nothing; it adds two fields to each repository, to choose which ones to send in `repo` when an upgrade note names some languages only: `extensions`, the number of files by extension in its last index (`{\"java\": 120, \"ts\": 34}`, null when unknown), and `last_full_rebuild_knot_version`. Allowed by `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.",
 )]
 pub async fn sync_outdated_handler(
     State(state): State<Arc<AppState>>,
@@ -86,7 +86,7 @@ pub async fn sync_outdated_handler(
         )
     })?;
     let (code, run) = if params.dry_run {
-        let plan = crate::rebuild::plan(&state, &selected, &dependencies);
+        let plan = crate::rebuild::describe_plan(&state, &selected, &dependencies).await;
         (StatusCode::OK, plan)
     } else {
         let run = crate::rebuild::start(&state, &selected, &dependencies);
