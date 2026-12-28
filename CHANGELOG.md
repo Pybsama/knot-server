@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [0.28.2] - 2026-12-28
+
+### Changed
+- **knot 1.39.0**, from 1.38.0 ([#112](https://github.com/raultov/knot-server/issues/112); [release notes](https://github.com/raultov/knot/releases/tag/v1.39.0)):
+  - A method that a JavaScript or TypeScript constructor function lacks is bound to the one it inherits, wherever its parent is declared, and not to a homonym of its own file (knot#253).
+  - A sync no longer gives the callers of a method to another one of its file with the same name, when they change places or lines are added above them. With a thousand of them, it ran Neo4j out of memory.
+  - Objective-C: `callers` finds `Motor.boost`, a method without arguments (knot#254). Methods with names of one or two letters, messages with `i++`, the methods after an `#else` and every name of `@property int width, height;` are indexed (knot#257 to knot#260).
+  - `/mcp`: the `path` `.` of `list_files` lists every file instead of none (knot#255), and `list_repo_dependencies` refuses a blank `repo_name` (knot#256).
+
+  Upgrade every node, then clean-sync the repositories holding JavaScript, TypeScript or Objective-C. The upgrade note in the README picks them from the dry run.
+- **A `webhook_secret` that starts or ends with whitespace is rejected with `400`** ([#108](https://github.com/raultov/knot-server/issues/108)), as an empty one is. HTTP drops that whitespace from the header GitLab's token comes in, so no delivery could match it.
+
+### Security
+- **A repository that commits `.knot` as a symlink, or a symlink in it, no longer overwrites another repository's index state, or any other file the server can write** ([#105](https://github.com/raultov/knot-server/issues/105)). A `.knot` that a repository commits is left out of its checkout, and the server's own is kept through each sync. The next job removes the links an earlier version left there, and logs where each led.
+
+### Fixed
+- **A repository that commits its own `.knot/index_state.json` kept the entities of deleted files**, because each sync took that state for the server's ([#105](https://github.com/raultov/knot-server/issues/105)). A clean sync removes those that are left.
+- **Every sync failed once the remote had replaced the registered branch with a tag of the same name**, or the reverse ([#110](https://github.com/raultov/knot-server/issues/110)). The sync now follows the name to the ref the remote has.
+- **A GitLab token with a letter beyond ASCII answered `401`** ([#108](https://github.com/raultov/knot-server/issues/108)), although it was the registered secret.
+- **A Bitbucket change without a type, named `refs/heads/<branch>`, started a sync** ([#107](https://github.com/raultov/knot-server/issues/107)). Its name is compared with the branch only.
+- **`--tracing-enabled=false` was refused** ([#106](https://github.com/raultov/knot-server/issues/106)), and so was `=true`. It takes an optional value, as the other switches do.
+- **`knot-server --help` printed the Neo4j password** held in `KNOT_NEO4J_PASSWORD` ([#111](https://github.com/raultov/knot-server/issues/111)).
+- **`docker-compose.yml` set the Neo4j user in `KNOT_NEO4J_USER`, which the server does not read** ([#109](https://github.com/raultov/knot-server/issues/109)). It is `KNOT_SERVER_NEO4J_USER`.
+
+### Tests
+- E2e: lifecycle Test BB covers a committed `.knot`, and Test U the webhook secrets; index updates Test BC a tag replaced with a branch, and Tests AZ and BA the call fixes of knot 1.39.0. Test G26 covers more of Objective-C, M8 and M9 the MCP fixes, and S9d `path=.` in both search routes.
+
 ## [0.28.1] - 2026-12-27
 
 ### Added
