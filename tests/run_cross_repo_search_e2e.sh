@@ -377,6 +377,18 @@ else
     fail "S9c — status=$S9C_CODE"
 fi
 
+# ── S9d: the path . is no filter, on both routes (knot 1.39.0, knot#255, #112) ──
+echo -e "\n${CYAN}S9d: path=. searches the whole repository${NC}"
+for S9D_ROUTE in "api/repos/$REPO_A_ID/search" api/search; do
+    S9D_ALL=$(curl -s "$BASE_URL/$S9D_ROUTE?q=AlphaService")
+    S9D_DOT=$(curl -s "$BASE_URL/$S9D_ROUTE?q=AlphaService&path=.")
+    if [ "$(jq 'arrays | length' <<<"$S9D_DOT" 2>/dev/null || echo 0)" -ge 1 ] && [ "$S9D_DOT" = "$S9D_ALL" ]; then
+        pass "S9d — /$S9D_ROUTE gives the same results with path=. and without a path"
+    else
+        fail "S9d — /$S9D_ROUTE with path=. gives $(head -c 300 <<<"$S9D_DOT")"
+    fi
+done
+
 # ── S10 (regression guard): per-repo route untouched ──
 echo -e "\n${CYAN}S10: per-repo search route unchanged${NC}"
 S10_CODE=$(curl -s -w "%{http_code}" -o "$TMP/s10.json" "$BASE_URL/api/repos/$REPO_A_ID/search?q=AlphaService")

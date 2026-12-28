@@ -128,7 +128,7 @@ create_fixture_repo() {
     cp "$FIXTURE_DIR"/http_endpoints/*.java "$work_path/"
     # C# explicit interface implementation callers test (G25, knot 1.32.0, knot#172).
     cp "$FIXTURE_DIR"/csharp/*.cs "$work_path/"
-    # Objective-C kinds and callers (G26, knot 1.38.0, #103).
+    # Objective-C kinds and callers (G26, knot 1.38.0 and 1.39.0, #103, #112).
     cp "$FIXTURE_DIR"/objc/*.[hm] "$work_path/"
 
     # Create a minimal README
@@ -775,7 +775,7 @@ if [ "$INDEXED_OK" = "true" ]; then
     fi
 
     # ── Test G26: Objective-C ──
-    # Fixture: tests/fixtures/objc/ (knot 1.38.0, knot#244, #103).
+    # Fixture: tests/fixtures/objc/ (knot 1.38.0 and 1.39.0, knot#244, #103, #112).
     echo -e "\n${CYAN}Test G26: Objective-C methods have callers, and its types are in the default graph${NC}"
     G26_CODE=$(curl -s -w "%{http_code}" -o "$TMP/g26_callers.json" \
       "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=Motor.startWithSpeed%3A")
@@ -791,6 +791,22 @@ if [ "$INDEXED_OK" = "true" ]; then
     else
       echo -e "${RED}FAIL${NC}: status=$G26_CODE, callers=\"$G26_CALLERS\", overview=\"$G26_KINDS\", Car->Motor edges=$G26_EDGE"
       cat "$TMP/g26_callers.json"
+      exit 1
+    fi
+    # knot 1.39.0 (#112): a method without arguments by its dotted name
+    # (knot#254), one with a name of two letters (knot#257) and every name of a
+    # @property (knot#260).
+    g26_callers_of() {
+      curl -s "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/callers?entity=$1" | jq -r '[.calls[]?.name] | unique | join(",")'
+    }
+    G26_BOOST=$(g26_callers_of Motor.boost)
+    G26_GO=$(g26_callers_of Car.go)
+    G26_PROPERTIES=$(curl -s "http://localhost:${SERVER_PORT}/api/repos/${REPO_ID}/explore?path=Car.m" \
+      | jq -r '[.entities[]? | select(.kind == "objc_property") | .name] | sort | join(",")')
+    if [ "$G26_BOOST" = "go" ] && [ "$G26_GO" = "drive" ] && [ "$G26_PROPERTIES" = "height,motor,width" ]; then
+      echo -e "${GREEN}PASS${NC}: Motor.boost <- go, Car.go <- drive, and Car has the properties height, motor and width"
+    else
+      echo -e "${RED}FAIL${NC}: callers of Motor.boost=\"$G26_BOOST\", of Car.go=\"$G26_GO\", properties of Car=\"$G26_PROPERTIES\""
       exit 1
     fi
 

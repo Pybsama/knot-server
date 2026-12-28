@@ -27,6 +27,11 @@
 #      DEPENDS_ON edge and its /deps entry on the next sync (knot#68).
 #   I. A cloned repository whose .knot/index_state.json is truncated syncs:
 #      the run indexes every file and writes the state again (knot#70).
+#  BB. A cloned repository that commits .knot as a link to another repository's
+#      leaves that one's state as it is, and keeps a state of its own through
+#      its syncs. One that commits its own index_state.json still loses the
+#      entities of a file that a push deletes, and a link in its .knot to a
+#      file outside does not get that file overwritten (#105).
 #   J. A working tree registered by a path or file:// URL ending in '/' gets
 #      the directory's id and is indexed (#31).
 #   K. /graph/repos with the default direction labels a consumer 'dependent'
@@ -56,7 +61,9 @@
 #   T. A local source at <workspace>/<id> (a working tree or a bare
 #      repository), or inside it, is rejected with 400 and left in place
 #      (#37).
-#   U. A blank webhook_secret is rejected with 400 (#38).
+#   U. A blank webhook_secret is rejected with 400 (#38), and so is one that
+#      starts or ends with whitespace; one with a letter beyond ASCII works as
+#      a GitLab token (#108).
 #   V. A signed push of 3 MiB is accepted and synced; one over 25 MiB gets
 #      413 (#41).
 #   Y. A sync whose repository lock another process holds waits queued, runs
@@ -336,6 +343,53 @@ if jq -e '.file_hashes' "$CS_STATE" >/dev/null 2>&1; then
     pass "index_state.json written again"
 else
     fail "index_state.json written again"
+fi
+
+# ── Test BB: a .knot of the repository's own (#105) ──
+echo -e "\n${CYAN}Test BB: a .knot the repository commits is not where its jobs keep their state${NC}"
+mkdir -p "$FIXTURE_DIR/knotowner-src" "$FIXTURE_DIR/knotlink-src"
+printf 'def knot_owner():\n    return 1\n' > "$FIXTURE_DIR/knotowner-src/a.py"
+printf 'def knot_link():\n    return 1\n' > "$FIXTURE_DIR/knotlink-src/a.py"
+make_bare knotowner
+make_bare knotlink
+# commit_knot <message>: push the .knot of knotlink-src, which a global
+# .gitignore may leave out of `git add`.
+commit_knot() {
+    (cd "$FIXTURE_DIR/knotlink-src" && git add -Af .knot)
+    push_change knotlink "$1"
+}
+ln -s ../knotowner/.knot "$FIXTURE_DIR/knotlink-src/.knot"
+commit_knot "a link"
+OWNER_STATE="$WORKSPACE_DIR/knotowner/.knot/index_state.json"
+LINK_STATE="$WORKSPACE_DIR/knotlink/.knot/index_state.json"
+if [ "$(register_repo "$FIXTURE_DIR/knotowner.git")" = knotowner ] && wait_indexed knotowner; then
+    OWNER_BEFORE=$(cksum < "$OWNER_STATE")
+    if [ "$(register_repo "$FIXTURE_DIR/knotlink.git")" = knotlink ] && wait_indexed knotlink; then
+        expect "$(cksum < "$OWNER_STATE")" = "$OWNER_BEFORE" "the state of the linked repository is left as it was"
+        expect "$(jq -r .repo_name "$LINK_STATE")" = knotlink "and the repository has one of its own"
+
+        # As `git add .` does where the indexer has run.
+        rm "$FIXTURE_DIR/knotlink-src/.knot"
+        mkdir "$FIXTURE_DIR/knotlink-src/.knot"
+        cp "$LINK_STATE" "$FIXTURE_DIR/knotlink-src/.knot/"
+        # The indexer writes this file, then renames it over the state.
+        echo precious > "$FIXTURE_DIR/knotlink-target"
+        ln -s "$FIXTURE_DIR/knotlink-target" "$FIXTURE_DIR/knotlink-src/.knot/index_state.json.$SERVER_PID.tmp"
+        printf 'def knot_later():\n    return 2\n' > "$FIXTURE_DIR/knotlink-src/later.py"
+        commit_knot "a state and a file"
+        sync_and_wait knotlink || fail "the sync after the state is committed completes"
+        expect "$(neo4j_entity_count knotlink knot_later)" = 1 "a file pushed with a state is indexed"
+        expect "$(cat "$FIXTURE_DIR/knotlink-target")" = precious "a file that a link pushed with it leads to is left as it was"
+        rm "$FIXTURE_DIR/knotlink-src/later.py"
+        push_change knotlink "no later.py"
+        sync_and_wait knotlink || fail "the sync after the file is deleted completes"
+        expect "$(neo4j_entity_count knotlink knot_later)" = 0 "and gone once a push deletes it"
+        expect "$(grep -c "IndexState file absent for 'knotlink'" "$SERVER_LOG")" = 1 "no sync lost the state and indexed every file"
+    else
+        fail "the repository that commits .knot is indexed"
+    fi
+else
+    fail "the repository linked to is indexed"
 fi
 
 # ── Test J: a path or file:// URL ending in '/' (#31) ──
@@ -646,10 +700,10 @@ expect_kept "$WORKSPACE_DIR/insrc/a.py" "$WORKSPACE_DIR/insrc/.git/HEAD" "$WORKS
 expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN("insrc", "inbare", "nestsrc"))] | length')" \
     = 0 "no repository registered for them"
 
-# ── Test U: a blank webhook secret (#38) ──
-echo -e "\n${CYAN}Test U: an empty or whitespace-only webhook_secret is rejected${NC}"
+# ── Test U: a blank webhook secret (#38), or one that no GitLab token matches (#108) ──
+echo -e "\n${CYAN}Test U: a webhook_secret that is empty, or starts or ends with whitespace, is rejected${NC}"
 make_tree "$FIXTURE_DIR/blanksecret" blanksecret_fixture
-for SECRET in "" "  "; do
+for SECRET in "" "  " " padded "; do
     REGISTERED=$(register_json "$(jq -n --arg url "$FIXTURE_DIR/blanksecret" --arg s "$SECRET" \
         '{url: $url, branch: "main", webhook_secret: $s}')")
     case "$REGISTERED" in
@@ -660,6 +714,15 @@ done
 wait_idle
 expect "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/repos/blanksecret")" = 404 \
     "no repository registered with a blank secret"
+GITLAB_SECRET="contraseña"
+REGISTERED=$(register_json "$(jq -n --arg url "$FIXTURE_DIR/blanksecret" --arg s "$GITLAB_SECRET" \
+    '{url: $url, branch: "main", webhook_secret: $s}')")
+expect "$REGISTERED" = "202 blanksecret" "a secret with a letter beyond ASCII is accepted"
+for TOKEN_CODE in "$GITLAB_SECRET 202" "contrasena 401"; do
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/webhook/blanksecret" \
+        -H 'Content-Type: application/json' -H 'X-Gitlab-Event: Push Hook' -H "X-Gitlab-Token: ${TOKEN_CODE% *}" \
+        -d '{"ref":"refs/heads/main"}')" = "${TOKEN_CODE#* }" "the GitLab token ${TOKEN_CODE% *} answers ${TOKEN_CODE#* }"
+done
 
 # ── Test V: a webhook delivery over 2 MiB (#41) ──
 echo -e "\n${CYAN}Test V: a signed 3 MiB push syncs, a push over 25 MiB answers 413${NC}"
@@ -825,6 +888,7 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - Java static-import and Kotlin route constants follow a push
   - A dependency removed from a manifest leaves DEPENDS_ON and /deps
   - A cloned repository with a corrupt index state re-indexes in full
+  - A .knot a repository commits, a link or a state, is not that of its jobs
   - A path or file:// URL ending in '/' registers under the directory's id
   - /graph/repos with the default direction labels dependents and dependencies
   - The class overview lifts a method call onto the callee's own class
@@ -834,7 +898,8 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - A URL ending in '/.' or '/..' is rejected and deletes nothing
   - A queue, batch, concurrency, Rayon pool or poll interval of 0, or over knot's maximum, stops the server at startup
   - A local source at or inside <workspace>/<id> is rejected and kept
-  - A blank webhook secret is rejected, and one stored earlier counts as none
+  - A blank or padded webhook secret is rejected, and a blank one stored earlier counts as none
+  - A GitLab token with a letter beyond ASCII is accepted
   - A signed 3 MiB push syncs; one over 25 MiB answers 413
   - A sync meeting a held repository lock runs once it is released
   - A source that holds the workspace is mirrored once, without it

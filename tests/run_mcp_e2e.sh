@@ -16,9 +16,11 @@
 #   M7 — explicit truncation: max_targets is forwarded and both surfaces
 #        report the same TRUE total / shown count / truncated flag; an
 #        integral float or a huge integer limit is honoured (knot#130)
-#   M8 — Origin, MCP-Protocol-Version and invalid JSON-RPC messages
+#   M8 — Origin, MCP-Protocol-Version and invalid JSON-RPC messages, and
+#        list_files, whose path . is the whole repository (knot 1.39.0, #112)
 #   M9 — an argument the tool's inputSchema does not allow is an error (#92),
-#        and so is a repo_name without a name (knot 1.38.0, #103)
+#        and so is a repo_name without a name (knot 1.38.0, #103), also for
+#        list_repo_dependencies (knot 1.39.0, #112)
 #
 # The statelessness invariant (D2: no Mcp-Session-Id) is asserted on EVERY
 # response captured by this suite — both nodes, including the restarted node
@@ -580,6 +582,10 @@ assert_contains "$M8_FILES_TEXT" "| File | Entities |" \
     "M8: single-repo list_files uses the two-column File/Entities table (knot#175)"
 assert_not_contains "$M8_FILES_TEXT" "| Repository | File | Entities |" \
     "M8: single-repo list_files omits the per-row Repository column (knot#175)"
+jq -c '.params.arguments.path = "."' "$TMP/list-files.json" > "$TMP/list-files-dot.json"
+M8_DOT_STATUS=$(mcp_post "$BASE_B" "$TMP/list-files-dot.json" "list-files-dot")
+assert_eq "$M8_DOT_STATUS $(jq -c .result "$TMP/list-files-dot-resp.json")" "200 $(jq -c .result "$TMP/list-files-resp.json")" \
+    "M8: the path . of list_files is the whole repository (knot#255)"
 
 for VERSION in 1999-01-01 not-a-version; do
     M8_STATUS=$(mcp_post "$BASE_A" "$TMP/tools-list.json" "version-$VERSION" -H "MCP-Protocol-Version: $VERSION")
@@ -629,6 +635,10 @@ for SCOPE in '""' '[""]' '[" "]' '[","]'; do
     m9_call search_hybrid_context "{\"query\":\"greeting\",\"repo_name\":$SCOPE}"
     assert_eq "$M9_GOT" "200 true" "M9: repo_name $SCOPE names no repository"
     assert_not_contains "$M9_TEXT" "Greeter" "M9: repo_name $SCOPE reads nothing"
+done
+for SCOPE in '""' '" "'; do
+    m9_call list_repo_dependencies "{\"repo_name\":$SCOPE}"
+    assert_eq "$M9_GOT" "200 true" "M9: list_repo_dependencies refuses the repo_name $SCOPE (knot#256)"
 done
 for SCOPE in null '["mcp-fixture"]'; do
     m9_call search_hybrid_context "{\"query\":\"greeting\",\"repo_name\":$SCOPE}"

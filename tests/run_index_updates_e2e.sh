@@ -30,6 +30,8 @@
 #  AF. A signed push to refs/tags/main on a repository cloned on the branch
 #      main, and to refs/heads/v1 on one cloned on the tag v1, answer 200 and
 #      enqueue nothing; a push to each one's tracked ref syncs it (#58).
+#  BC. Once the remote of the repository on the tag v1 has replaced it with a
+#      branch v1, a sync indexes the branch, and pushes to it sync it (#110).
 #  AG. A working tree's .git, registered on master while the tree is on a
 #      feature branch with an uncommitted file, gets the tree's id and indexes
 #      master's commits only; a sync follows a new commit on master (#59).
@@ -60,6 +62,11 @@
 #  AX. A C# type is not the TypeScript class of its name, a method an imported
 #      object lacks is not its sibling's, and an object in a class field has
 #      its callers in the file of the class (knot 1.38.0, #103).
+#  AZ. The caller of a method that a JavaScript constructor function inherits
+#      from a parent of another file is a caller of the parent's, not of a
+#      homonym in its own file (knot 1.39.0, knot#253, #112).
+#  BA. Two methods of a file with the same name keep their callers when a sync
+#      finds that they have changed places (knot 1.39.0, #112).
 #  AY. On the server of AW, a dry run gives the file extensions of each
 #      repository, a file without declarations included, and starts nothing
 #      (#104).
@@ -445,6 +452,21 @@ else
     fail "the webhook repositories are indexed"
 fi
 
+# ── Test BC: a tag replaced with a branch of its name (#110) ──
+echo -e "\n${CYAN}Test BC: a sync follows the registered name once the remote has made a branch of the tag${NC}"
+printf 'def hooktag_on_branch():\n    return 2\n' > "$FIXTURE_DIR/hookref-src/b.py"
+(cd "$FIXTURE_DIR/hookref-src" && git add -A && $GIT commit -qm "on the branch" &&
+    git push -q "$FIXTURE_DIR/hooktag.git" :refs/tags/v1 HEAD:refs/heads/v1)
+if sync_and_wait hooktag; then
+    expect "$(neo4j_entity_count hooktag hooktag_on_branch)" = 1 "the commit of the branch is indexed"
+    expect "$(deliver_push hooktag "$HOOKREF_SECRET" "$FIXTURE_DIR/push-tags-v1.json")" = 200 \
+        "a push to the tag is now ignored"
+    expect "$(deliver_push hooktag "$HOOKREF_SECRET" "$FIXTURE_DIR/push-heads-v1.json")" = 202 \
+        "and one to the branch syncs the repository"
+else
+    fail "the sync completes once the tag is a branch"
+fi
+
 # ── Test AG: a working tree's .git registered on a branch (#59) ──
 echo -e "\n${CYAN}Test AG: a working tree's .git registered on master indexes master only${NC}"
 BS="$FIXTURE_DIR/branchsrc"
@@ -755,6 +777,44 @@ else
     fail "the repository of the homonyms is indexed"
 fi
 
+# calls_to <repo> <entity>: "<caller>><file>:<line>" of each call to it.
+calls_to() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/$1/callers?entity=$2" |
+        jq -r '[.calls[]? | "\(.name)>\(.target_file_path):\(.target_start_line)"] | sort | join(",")'
+}
+
+# ── Test AZ: an inherited JavaScript method (knot 1.39.0, knot#253, #112) ──
+echo -e "\n${CYAN}Test AZ: a call to an inherited method goes to that of the parent, not to a homonym of its file${NC}"
+AZ="$FIXTURE_DIR/inherited"
+mkdir -p "$AZ"
+printf 'function Base() {}\nBase.prototype.run = function () { return 1; };\nmodule.exports = Base;\n' > "$AZ/base.js"
+printf 'const util = require("util");\nconst Base = require("./base");\nfunction Gate() {}\nutil.inherits(Gate, Base);\nfunction Sibling() {}\nSibling.prototype.run = function () { return 2; };\nfunction useGate() { return new Gate().run(); }\n' \
+    > "$AZ/gates.js"
+if [ "$(register_repo "$AZ")" = inherited ] && wait_indexed inherited; then
+    expect "$(calls_to inherited run)" = "useGate>base.js:2" "the inherited method has the caller, and its homonym none"
+else
+    fail "the repository of the inherited method is indexed"
+fi
+
+# ── Test BA: two methods with one name that change places (knot 1.39.0, #112) ──
+echo -e "\n${CYAN}Test BA: methods of a file with the same name keep their callers when they change places${NC}"
+BA="$FIXTURE_DIR/twins"
+BA_LEFT='export const left = { spin() { return 1; } };'
+BA_RIGHT='export const right = { spin() { return 2; } };'
+mkdir -p "$BA"
+printf '%s\n' "$BA_LEFT" "$BA_RIGHT" > "$BA/parts.js"
+printf 'import { left } from "./parts";\nexport function callLeft() { return left.spin(); }\n' > "$BA/left.js"
+printf 'import { right } from "./parts";\nexport function callRight() { return right.spin(); }\n' > "$BA/right.js"
+if [ "$(register_repo "$BA")" = twins ] && wait_indexed twins; then
+    # knot names both methods spin: their lines tell them apart.
+    expect "$(calls_to twins spin)" = "callLeft>parts.js:1,callRight>parts.js:2" "each method has its own caller"
+    printf '%s\n' "$BA_RIGHT" "$BA_LEFT" > "$BA/parts.js"
+    sync_and_wait twins || fail "the sync after they change places completes"
+    expect "$(calls_to twins spin)" = "callLeft>parts.js:2,callRight>parts.js:1" "and still has it once they have changed places"
+else
+    fail "the repository of the methods with one name is indexed"
+fi
+
 # ── Test AW: one request rebuilds what an older knot built, in order (#100) ──
 echo -e "\n${CYAN}Test AW: the outdated repositories are clean-synced libraries first${NC}"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/sync/outdated?repo=all")" = 403 \
@@ -852,6 +912,7 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - Nested classes and member types bind through their own and imported classes
   - A repository deleted while its sync runs leaves nothing behind
   - A webhook push to the tag or branch the checkout does not track is ignored
+  - A sync follows the registered name when the remote replaces a tag with a branch
   - A working tree's .git registered on a branch indexes that branch only
   - A working tree re-registered as its own .git, and back, keeps the index
   - A local mirror follows .knot* deletions, nested .gitignore files and type changes
@@ -860,6 +921,8 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - A file restored by a later sync gets its unchanged callers back
   - A TypeScript call goes to the method of the value it is made on
   - A call or a type is not bound to a homonym of another language or object
+  - A call to an inherited JavaScript method goes to that of the parent
+  - Methods of a file with the same name keep their callers when they change places
   - One request clean-syncs the outdated repositories, libraries before their consumers
   - A dry run gives the file extensions of each repository
 VALIDATED
