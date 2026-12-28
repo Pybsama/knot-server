@@ -7,6 +7,7 @@ use anyhow::Context as _;
 
 use crate::git_process;
 use crate::models::RepoEntry;
+use crate::state_dir;
 
 /// How long the check before a fresh clone and the change check wait for
 /// `git ls-remote` (issues #57, #73).
@@ -46,7 +47,8 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
 
     // For HTTPS auth, we'd set GIT_ASKPASS or credential helper
     // This is done in a future phase (Phase 4/5 credential management)
-    git_process::run(&mut cmd, "git clone", Some(TRANSFER_MAX_SILENCE)).await?;
+    let clone = git_process::run(&mut cmd, "git clone", Some(TRANSFER_MAX_SILENCE));
+    state_dir::protect_from(local_path, clone).await?;
 
     tracing::info!("Clone of {} completed", repo.id);
     Ok(())
@@ -225,7 +227,7 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
     reset
         .args(["reset", "--hard", &tracked.local_ref])
         .current_dir(local_path);
-    git_process::run(&mut reset, "git reset", None).await?;
+    state_dir::protect_from(local_path, git_process::run(&mut reset, "git reset", None)).await?;
 
     tracing::info!("Pull of {} completed", repo.id);
     Ok(())
@@ -1110,6 +1112,54 @@ mod tests {
         fs::remove_file(&lock).unwrap();
         run_git_pull(&repo).await.unwrap();
         assert_eq!(tracked_kind_of(&repo).await, Some(TrackedKind::Tag));
+    }
+
+    /// Issue #105: a `.knot` the repository commits, a state or a link, stays
+    /// out of the checkout, and a pull keeps the state a job saved there.
+    #[tokio::test]
+    async fn test_a_committed_knot_stays_out_of_the_checkout() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        let repo = create_test_repo_entry("r", bare_url, &dir.path().join("cloned"));
+        let ours = Path::new(&repo.local_path).join(".knot");
+        let theirs = work.join(".knot");
+        let push = |message: &str| {
+            git(&work, &["add", "--all", "--force", "."]);
+            git(&work, &["commit", "-q", "-m", message]);
+            git(&work, &["push", "-q", "origin", "main"]);
+        };
+        let state = "index_state.json";
+
+        fs::create_dir(&theirs).unwrap();
+        fs::write(theirs.join(state), "theirs").unwrap();
+        push("a state");
+        run_git_clone(&repo).await.unwrap();
+        assert!(!ours.exists());
+        fs::create_dir(&ours).unwrap();
+        fs::write(ours.join(state), "ours").unwrap();
+        run_git_pull(&repo).await.unwrap();
+        assert_eq!(fs::read_to_string(ours.join(state)).unwrap(), "ours");
+
+        fs::remove_dir_all(&theirs).unwrap();
+        push("no state");
+        run_git_pull(&repo).await.unwrap();
+        assert_eq!(fs::read_to_string(ours.join(state)).unwrap(), "ours");
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &theirs).unwrap();
+            push("a link");
+            for _ in 0..2 {
+                run_git_pull(&repo).await.unwrap();
+                assert_eq!(fs::read_to_string(ours.join(state)).unwrap(), "ours");
+            }
+            run_git_clone(&repo).await.unwrap();
+            assert!(fs::symlink_metadata(&ours).is_err());
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        }
     }
 
     #[test]

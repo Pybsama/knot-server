@@ -17,6 +17,7 @@ mod registry;
 mod repo_gauges;
 mod scheduler;
 mod startup_guard;
+mod state_dir;
 mod telemetry;
 mod time_utils;
 mod vector_check;

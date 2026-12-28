@@ -906,6 +906,8 @@ async fn run_locked_job(
     // have been moved into the repository's directory meanwhile (issue #37).
     crate::models::check_source_outside(&repo.url, Path::new(&repo.local_path))
         .map_err(|reason| refusal(repo, &reason))?;
+    // Before the saved state is read or written (issue #105).
+    crate::state_dir::remove_links(Path::new(&repo.local_path))?;
 
     // 2. Decide plan, check the source is reachable, and wipe artifacts if
     //    needed (under the lock, so no race with re-registration)
@@ -2947,6 +2949,31 @@ mod tests {
         let entry = registry_entry(&state, "seed");
         assert_eq!(entry.last_indexed, None, "the index was wiped");
         assert_eq!(entry.last_full_rebuild_knot_version, None);
+    }
+
+    /// Issue #105: the link to another repository's state that an earlier
+    /// version left in a checkout is not followed: the job of a switch finds
+    /// no state to keep.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_job_does_not_follow_a_link_to_a_saved_state() {
+        let dir = TempDir::new().unwrap();
+        create_bare_repo(dir.path());
+        let state = create_test_state(&dir.path().join("workspace")).await;
+        let (repo, local) = seed_switch(&state, &dir.path().join("seed/.git"), &["README.md"]);
+        let other = dir.path().join("workspace").join("other-state");
+        std::fs::rename(local.join(".knot"), &other).unwrap();
+        std::os::unix::fs::symlink(&other, local.join(".knot")).unwrap();
+        let saved = std::fs::read(other.join("index_state.json")).unwrap();
+
+        let _ = process_repository(&repo, &state, &clone_job("seed")).await;
+
+        assert_eq!(registry_entry(&state, "seed").last_indexed, None);
+        assert!(local.join(".git").exists());
+        assert_eq!(
+            std::fs::read(other.join("index_state.json")).unwrap(),
+            saved
+        );
     }
 
     /// Issue #60: only a plan that wipes the index before a fresh clone or

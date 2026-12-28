@@ -73,6 +73,9 @@ pub(crate) fn indexed_extensions(repo_path: &str) -> Option<BTreeMap<String, u64
     struct SavedState {
         file_hashes: HashMap<String, serde::de::IgnoredAny>,
     }
+    if !crate::state_dir::is_own(Path::new(repo_path)) {
+        return None; // A link leads to the state of another (issue #105).
+    }
     let state_file = Path::new(repo_path).join(".knot").join("index_state.json");
     let content = std::fs::read(state_file).ok()?;
     let state: SavedState = serde_json::from_slice(&content).ok()?;
@@ -156,6 +159,19 @@ mod tests {
             assert_eq!(indexed_extensions(dir.path().to_str().unwrap()), None);
             assert_eq!(std::fs::read_to_string(&state_file).unwrap(), raw);
         }
+    }
+
+    /// Issue #105: a link leads to the state of another repository.
+    #[cfg(unix)]
+    #[test]
+    fn test_indexed_extensions_does_not_follow_a_link() {
+        let (dir, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let mut state = knot::pipeline::state::IndexState::default();
+        state.file_hashes.insert("a.ts".into(), "h".into());
+        state.save(other.path().to_str().unwrap()).unwrap();
+        let link = dir.path().join(".knot");
+        std::os::unix::fs::symlink(other.path().join(".knot"), link).unwrap();
+        assert_eq!(indexed_extensions(dir.path().to_str().unwrap()), None);
     }
 
     #[test]
