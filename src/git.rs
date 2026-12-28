@@ -56,13 +56,14 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
 /// tag, like `git clone --branch`) without touching the local checkout. The
 /// worker runs it before wiping a repository for a fresh clone.
 pub async fn check_remote_reachable(repo: &RepoEntry) -> anyhow::Result<()> {
-    remote_kind(repo).await.map(|_| ())
+    remote_kind(repo, TrackedKind::Branch).await.map(|_| ())
 }
 
-/// Whether `repo.branch` is a branch or a tag of `repo.url`: the branch when
-/// the remote has both, as `git clone --branch` chooses. Fails when the remote
-/// does not answer or has neither.
-async fn remote_kind(repo: &RepoEntry) -> anyhow::Result<TrackedKind> {
+/// Whether `repo.branch` is a branch or a tag of `repo.url`. When the remote
+/// has both it is `preferred`: the branch, as `git clone --branch` chooses,
+/// unless a checkout tracks the tag. Fails when the remote does not answer or
+/// has neither.
+async fn remote_kind(repo: &RepoEntry, preferred: TrackedKind) -> anyhow::Result<TrackedKind> {
     let branch = format!("refs/heads/{}", repo.branch);
     let tag = format!("refs/tags/{}", repo.branch);
     let output = ls_remote(repo, &[branch.clone(), tag.clone()]).await?;
@@ -76,12 +77,12 @@ async fn remote_kind(repo: &RepoEntry) -> anyhow::Result<TrackedKind> {
     // git takes the names for patterns: `refs/heads/mai*` lists
     // `refs/heads/main`, which is not the branch asked for (issue #84).
     let listing = String::from_utf8_lossy(&output.stdout);
-    if listed_commit(&listing, &branch).is_some() {
-        Ok(TrackedKind::Branch)
-    } else if listed_commit(&listing, &tag).is_some() {
-        Ok(TrackedKind::Tag)
-    } else {
-        Err(branch_not_found(repo))
+    let has = |name| listed_commit(&listing, name).is_some();
+    match (has(&branch), has(&tag)) {
+        (true, true) => Ok(preferred),
+        (true, false) => Ok(TrackedKind::Branch),
+        (false, true) => Ok(TrackedKind::Tag),
+        (false, false) => Err(branch_not_found(repo)),
     }
 }
 
@@ -216,26 +217,7 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
 
     tracing::info!("Pulling {} at {}", repo.id, repo.local_path);
 
-    let tracked = match tracked_kind_of(repo).await {
-        Some(kind) => TrackedRef::of(kind, &repo.branch),
-        // Neither in the checkout: a registration changed the branch and its
-        // clone failed. The remote tells what the new one is.
-        None => {
-            let tracked = TrackedRef::of(remote_kind(repo).await?, &repo.branch);
-            remove_refs_in_the_way(local_path, &tracked.local_ref).await?;
-            tracked
-        }
-    };
-
-    // Without the tags git follows by itself: nobody reads them, and one the
-    // checkout cannot store fails the whole fetch, such as `v1/rc1` where the
-    // remote had a tag `v1` before (issue #97). A tracked tag has its refspec.
-    let mut fetch = tokio::process::Command::new("git");
-    fetch
-        .args(["fetch", "--progress", "--no-tags", "origin"])
-        .arg(&tracked.refspec)
-        .current_dir(local_path);
-    git_process::run(&mut fetch, "git fetch", Some(TRANSFER_MAX_SILENCE)).await?;
+    let tracked = fetch_tracked_ref(repo).await?;
 
     remove_leftover_index_lock(local_path).await?;
     // Silent however long it takes, so its silence says nothing.
@@ -247,6 +229,57 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
 
     tracing::info!("Pull of {} completed", repo.id);
     Ok(())
+}
+
+/// Fetch the ref `repo`'s checkout tracks, and return it.
+async fn fetch_tracked_ref(repo: &RepoEntry) -> anyhow::Result<TrackedRef> {
+    let Some(held) = tracked_kind_of(repo).await else {
+        // Neither in the checkout: a registration changed the branch and its
+        // clone failed. The remote tells what the new one is.
+        return fetch_new_ref(repo, remote_kind(repo, TrackedKind::Branch).await?).await;
+    };
+    let tracked = TrackedRef::of(held, &repo.branch);
+    let Err(error) = fetch(repo, &tracked).await else {
+        return Ok(tracked);
+    };
+    match remote_kind(repo, held).await {
+        // The remote has replaced the branch with a tag of its name, or the
+        // tag with a branch (issue #110). The old ref goes, or the next pull
+        // would take it for the tracked one.
+        Ok(kind) if kind != held => {
+            let new = fetch_new_ref(repo, kind).await?;
+            delete_ref(Path::new(&repo.local_path), &tracked.local_ref).await?;
+            tracing::info!(
+                "'{}' now tracks {}: {} is gone from the remote",
+                repo.id,
+                new.local_ref,
+                tracked.local_ref
+            );
+            Ok(new)
+        }
+        _ => Err(error),
+    }
+}
+
+/// Fetch the ref of this `kind` that `repo.branch` names in the remote, which
+/// the checkout does not hold yet, and return it.
+async fn fetch_new_ref(repo: &RepoEntry, kind: TrackedKind) -> anyhow::Result<TrackedRef> {
+    let tracked = TrackedRef::of(kind, &repo.branch);
+    remove_refs_in_the_way(Path::new(&repo.local_path), &tracked.local_ref).await?;
+    fetch(repo, &tracked).await?;
+    Ok(tracked)
+}
+
+async fn fetch(repo: &RepoEntry, tracked: &TrackedRef) -> anyhow::Result<()> {
+    // Without the tags git follows by itself: nobody reads them, and one the
+    // checkout cannot store fails the whole fetch, such as `v1/rc1` where the
+    // remote had a tag `v1` before (issue #97). A tracked tag has its refspec.
+    let mut fetch = tokio::process::Command::new("git");
+    fetch
+        .args(["fetch", "--progress", "--no-tags", "origin"])
+        .arg(&tracked.refspec)
+        .current_dir(&repo.local_path);
+    git_process::run(&mut fetch, "git fetch", Some(TRANSFER_MAX_SILENCE)).await
 }
 
 /// Remove the refs of `clone` that git cannot store next to `wanted`, which
@@ -262,13 +295,20 @@ async fn remove_refs_in_the_way(clone: &Path, wanted: &str) -> anyhow::Result<()
         .lines()
         .filter(|held| exclude_each_other(held, wanted))
     {
-        // `origin/HEAD` names another ref, which is not the one to delete.
-        let delete = ["update-ref", "--no-deref", "-d", stale];
-        read_git_dir(&git_dir, &delete)
-            .await?
-            .with_context(|| format!("cannot delete {stale}, which is in the way of {wanted}"))?;
+        delete_ref(clone, stale)
+            .await
+            .with_context(|| format!("{stale} is in the way of {wanted}"))?;
         tracing::info!("Deleted {stale}, gone from the remote and in the way of {wanted}");
     }
+    Ok(())
+}
+
+async fn delete_ref(clone: &Path, name: &str) -> anyhow::Result<()> {
+    // `origin/HEAD` names another ref, which is not the one to delete.
+    let delete = ["update-ref", "--no-deref", "-d", name];
+    read_git_dir(&clone.join(".git"), &delete)
+        .await?
+        .with_context(|| format!("cannot delete {name}"))?;
     Ok(())
 }
 
@@ -1004,6 +1044,72 @@ mod tests {
             assert!(!has_ref(&clone, &stored(&held)), "{held}");
             assert!(has_ref(&clone, &stored(&beside)), "{beside}");
         }
+    }
+
+    /// Issue #110: once the remote has replaced the tracked branch with a tag
+    /// of its name, or the tag with a branch, each pull follows it. While it
+    /// has neither, the pull fails and the checkout stays as it is.
+    #[tokio::test]
+    async fn test_git_pull_follows_a_branch_replaced_with_a_tag_and_back() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        let mut repo = create_test_repo_entry("r", bare_url, &dir.path().join("cloned"));
+        repo.branch = "v2".into();
+        git(&work, &["push", "-q", "origin", "HEAD:refs/heads/v2"]);
+        run_git_clone(&repo).await.unwrap();
+
+        let kinds = [
+            ("refs/heads/v2", TrackedKind::Branch),
+            ("refs/tags/v2", TrackedKind::Tag),
+            ("refs/heads/v2", TrackedKind::Branch),
+        ];
+        for replaced in kinds.windows(2) {
+            let ((old, held), (new, kind)) = (replaced[0], replaced[1]);
+            git(&work, &["push", "-q", "origin", &format!(":{old}")]);
+            let gone = run_git_pull(&repo).await.expect_err(old).to_string();
+            assert!(gone.contains("git fetch failed"), "{gone}");
+            assert_eq!(tracked_kind_of(&repo).await, Some(held));
+
+            git(&work, &["commit", "-q", "--allow-empty", "-m", new]);
+            git(&work, &["push", "-q", "origin", &format!("HEAD:{new}")]);
+            for _ in 0..2 {
+                run_git_pull(&repo).await.unwrap();
+                assert_eq!(
+                    checkout_revision(&repo.local_path).await.unwrap(),
+                    remote_revision(&repo).await.unwrap(),
+                    "{new}"
+                );
+                assert_eq!(tracked_kind_of(&repo).await, Some(kind));
+            }
+        }
+    }
+
+    /// A fetch that fails while the remote still has the tracked tag is no
+    /// reason to follow the branch of its name (issue #110).
+    #[tokio::test]
+    async fn test_a_failed_fetch_does_not_change_what_is_tracked() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        let clone = dir.path().join("cloned");
+        let mut repo = create_test_repo_entry("r", bare_url, &clone);
+        repo.branch = "v1".into();
+        git(&work, &["push", "-q", "origin", "HEAD:refs/tags/v1"]);
+        run_git_clone(&repo).await.unwrap();
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        let refspecs = ["+HEAD:refs/tags/v1", "HEAD:refs/heads/v1"];
+        git(&work, &["push", "-q", "origin", refspecs[0], refspecs[1]]);
+
+        // The moved tag cannot be written, the branch could.
+        let lock = clone.join(".git").join("refs/tags/v1.lock");
+        fs::write(&lock, "").unwrap();
+        let err = run_git_pull(&repo).await.unwrap_err().to_string();
+        assert!(err.contains("refs/tags/v1"), "{err}");
+        assert!(!has_ref(&clone, "refs/remotes/origin/v1"));
+        fs::remove_file(&lock).unwrap();
+        run_git_pull(&repo).await.unwrap();
+        assert_eq!(tracked_kind_of(&repo).await, Some(TrackedKind::Tag));
     }
 
     #[test]
