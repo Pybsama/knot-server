@@ -53,7 +53,7 @@ pub struct ServerConfig {
     #[arg(long, env = "KNOT_SERVER_NEO4J_USER", default_value = "neo4j")]
     pub neo4j_user: String,
 
-    #[arg(long, env = "KNOT_NEO4J_PASSWORD")]
+    #[arg(long, env = "KNOT_NEO4J_PASSWORD", hide_env_values = true)]
     pub neo4j_password: String,
 
     #[arg(
@@ -191,7 +191,15 @@ pub struct ServerConfig {
     )]
     pub allow_clean_sync: bool,
 
-    #[arg(long, env = "KNOT_SERVER_TRACING_ENABLED", default_value_t = false)]
+    #[arg(
+        long,
+        env = "KNOT_SERVER_TRACING_ENABLED",
+        default_value_t = false,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = false
+    )]
     pub tracing_enabled: bool,
 
     #[arg(
@@ -513,12 +521,41 @@ mod tests {
         assert!(parse_args(&[]).metrics_enabled);
     }
 
-    /// Issue #78: the flag takes a value, and still works without one.
+    /// Issues #78 and #106: every switch takes a value, which wins over its
+    /// variable, and still works without one.
     #[test]
-    fn test_metrics_can_be_disabled() {
-        assert!(!parse_args(&["--metrics-enabled=false"]).metrics_enabled);
-        assert!(!parse_args(&["--metrics-enabled", "false"]).metrics_enabled);
-        assert!(parse_args(&["--metrics-enabled"]).metrics_enabled);
+    fn test_every_switch_takes_an_optional_value() {
+        let command = ServerConfig::command();
+        let mut switches = Vec::new();
+        for arg in command.get_arguments() {
+            if arg.get_value_parser().type_id() != std::any::TypeId::of::<bool>() {
+                continue;
+            }
+            let id = arg.get_id().as_str();
+            let flag = format!("--{}", arg.get_long().unwrap());
+            let parse = |args: &[&str]| {
+                let args = ["knot-server", "--neo4j-password", "s"].iter().chain(args);
+                let matches = command.clone().try_get_matches_from(args).unwrap();
+                matches.get_flag(id)
+            };
+            assert!(parse(&[&flag]), "{flag}");
+            for value in [true, false] {
+                assert_eq!(parse(&[&format!("{flag}={value}")]), value, "{flag}");
+                assert_eq!(parse(&[&flag, &value.to_string()]), value, "{flag}");
+            }
+            switches.push(id);
+        }
+        assert!(switches.contains(&"tracing_enabled"), "{switches:?}");
+    }
+
+    /// Issue #111: the help shows the variable of the password, not its value.
+    #[test]
+    fn test_help_hides_the_neo4j_password() {
+        let command = ServerConfig::command();
+        let password = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "neo4j_password");
+        assert!(password.unwrap().is_hide_env_values_set());
     }
 
     #[test]
