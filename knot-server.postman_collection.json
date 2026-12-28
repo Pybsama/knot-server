@@ -450,7 +450,7 @@
             {
               "key": "path",
               "value": "",
-              "description": "Optional path filter: repo-relative directory prefix (src/api, matched on a path boundary) or glob (src/**/*_test.rs). Disabled = omitted = search every file.",
+              "description": "Optional path filter: repo-relative directory prefix (src/api, matched on a path boundary; . is the whole repository) or glob (src/**/*_test.rs). Disabled = omitted = search every file.",
               "disabled": true
             },
             {
@@ -536,7 +536,7 @@
             {
               "key": "path",
               "value": "",
-              "description": "Optional path filter: repo-relative directory prefix (src/api, matched on a path boundary) or glob (src/**/*_test.rs). Disabled = omitted = search every file.",
+              "description": "Optional path filter: repo-relative directory prefix (src/api, matched on a path boundary; . is the whole repository) or glob (src/**/*_test.rs). Disabled = omitted = search every file.",
               "disabled": true
             },
             {

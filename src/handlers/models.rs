@@ -21,8 +21,9 @@ pub struct SearchParams {
     #[param(example = 5, default = 5, minimum = 1, maximum = 100)]
     pub max_results: Option<usize>,
     /// Optional path filter: a repo-relative directory prefix (`src/api`,
-    /// matched on a path boundary so `src/api-notes.md` never matches) or a
-    /// glob (`src/**/*_test.rs`). Omit to search every file.
+    /// matched on a path boundary so `src/api-notes.md` never matches; `.` is
+    /// the whole repository) or a glob (`src/**/*_test.rs`). Omit to search
+    /// every file.
     #[param(example = "src/api")]
     pub path: Option<String>,
     /// Comma-separated entity kind filter forwarded to knot: exact wire-format
@@ -84,8 +85,9 @@ pub struct GlobalSearchParams {
     #[param(example = 5, default = 5, minimum = 1, maximum = 100)]
     pub max_results: Option<usize>,
     /// Optional path filter: a repo-relative directory prefix (`src/api`,
-    /// matched on a path boundary) or a glob (`src/**/*_test.rs`), applied
-    /// within every repository of the scope. Omit to search every file.
+    /// matched on a path boundary; `.` is the whole repository) or a glob
+    /// (`src/**/*_test.rs`), applied within every repository of the scope.
+    /// Omit to search every file.
     #[param(example = "src/api")]
     pub path: Option<String>,
     /// Comma-separated entity kind filter forwarded to knot: exact wire-format

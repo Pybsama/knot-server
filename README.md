@@ -253,6 +253,42 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   A call on an object in a class field (`p.store.open()`) is found in the file of the class too.
 > - `/mcp` answers with an error to a `repo_name` without a name (`""`, `[""]`), which used to search
 >   every repository. Leave it out, or send `null` or `"all"`, for that.
+>
+> ⚠️ **Upgrading to v0.28.2 (knot 1.39.0) — JavaScript, TypeScript and Objective-C calls.**
+> - Upgrade every node of a cluster first: one still on 0.28.1 writes the old edges. Then clean-sync
+>   the repositories holding JavaScript, TypeScript or Objective-C, on a node running with
+>   `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. A plain sync gives the fixes only to the files it indexes
+>   again.
+> - One that skipped the rebuild of v0.28.1 or v0.28.0 still needs it. This picks each repository by
+>   the version that last rebuilt it, and those whose files are unknown. Look at `$ids` before the
+>   second request: `.h` files may be plain C or C++, which gains nothing.
+>
+>   ```bash
+>   ids=$(curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" | jq -r '
+>     ["js", "mjs", "cjs", "jsx", "ts", "tsx", "cts", "m", "mm", "h"] as $new
+>     | {"1.38.0": $new, "1.37.0": ($new + ["cs"])} as $since
+>     | [.repositories[] | select(.state != "skipped")
+>        | $since[.last_full_rebuild_knot_version // ""] as $fixed
+>        | select(.extensions == null or $fixed == null or any(.extensions | keys[]; IN($fixed[])))
+>        | .id] | join(",")')
+>   echo "$ids"
+>   curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=$ids" | jq
+>   ```
+> - `$ids` leaves out what the plan gives as `skipped`. One skipped for another `reason` than being up
+>   to date is still outdated: if others depend on it, register it again before you rebuild them, or
+>   they can lose their calls into it.
+> - `callers` changes: a method that a JavaScript or TypeScript constructor function lacks is the one
+>   it inherits, wherever its parent is declared, and not one of the same name in its own file. A
+>   caller that was wrong goes away, or moves to the inherited method.
+> - A sync no longer gives the callers of a method to another one of its file with the same name, as
+>   those of two objects, when they change places or lines are added above them. This holds from the
+>   first sync, but callers that an earlier one gave to the wrong method stay so until a clean sync.
+> - A `.knot` that a repository commits is left out of its checkout. If it is a link, the next sync
+>   indexes every file. If it holds an `index_state.json` (`git ls-files .knot` lists it), clean-sync
+>   the repository: files deleted since could stay in its index. `Removed the link` in the log names a
+>   file or directory that an earlier version may have written to through a link a repository commits.
+> - Registering a repository with a `webhook_secret` that starts or ends with whitespace answers
+>   `400`. One already registered goes on working, except with GitLab, where it never did.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -337,8 +373,8 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   | Field | Required | Description |
   |-------|----------|-------------|
   | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path), and the one before it when the last is `.git` (`/src/app/.git` is `app`). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
-  | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. A local working tree is mirrored as it is on disk, whatever its branch: there `branch` only filters webhook pushes (see below). |
-  | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. An empty or whitespace-only value is rejected with `400`: omit the field to register without webhooks. |
+  | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. When the remote replaces one with the other, the next sync follows it. A local working tree is mirrored as it is on disk, whatever its branch: there `branch` only filters webhook pushes (see below). |
+  | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. A value that is empty, or starts or ends with whitespace, is rejected with `400`: omit the field to register without webhooks. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
 
   > A private repository needs an SSH URL (`git@github.com:owner/repo.git`) and the SSH key
@@ -400,7 +436,8 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
    > sync). The `.knot/` indexer-state directory and `.knot.lock` are never
    > copied from the source — the mirror's own incremental state, at the
    > mirror's root, is always preserved. Any other entry, `.knotes/` or
-   > `.knot-env.py` included, is mirrored and pruned like the rest.
+   > `.knot-env.py` included, is mirrored and pruned like the rest. A clone
+   > leaves out the `.knot` a repository commits too, whatever it is.
    >
    > `.gitignore` files apply as git reads them: a pattern with a slash in a
    > nested `.gitignore` (`/generated/`, `config/local.py`) is anchored to that
@@ -562,7 +599,7 @@ rewrites the registry, and the job then runs as a plain sync. Let pending clean
 syncs complete before rolling back.
 
 ### 🔍 Code Intelligence Search
-- **`GET /api/repos/:id/search?q=...&kinds=...&path=...&max_results=...`**: Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. The optional `kinds` filter accepts comma-separated exact wire-format kinds (e.g. `rust_function`) or aliases like `definition`, `class`, `function` (knot's kind filter, forwarded verbatim). The optional `path` filter accepts a repo-relative directory prefix (`src/api`, matched on a path boundary) or a glob (`src/**/*_test.rs`). `max_results` is **enforced** at 1..=100 (default 5): requests above 100 are clamped to 100 — there is no pagination or cursor, so to look past the bound narrow the search with `kinds` / `path` or refine the query.
+- **`GET /api/repos/:id/search?q=...&kinds=...&path=...&max_results=...`**: Semantic + structural search. Find code by meaning, class name, method signature, or docstrings. The optional `kinds` filter accepts comma-separated exact wire-format kinds (e.g. `rust_function`) or aliases like `definition`, `class`, `function` (knot's kind filter, forwarded verbatim). The optional `path` filter accepts a repo-relative directory prefix (`src/api`, matched on a path boundary; `.` is the whole repository) or a glob (`src/**/*_test.rs`). `max_results` is **enforced** at 1..=100 (default 5): requests above 100 are clamped to 100 — there is no pagination or cursor, so to look past the bound narrow the search with `kinds` / `path` or refine the query.
 - **`GET /api/repos/:id/callers?entity=...&max_targets=...`**: Reverse dependency lookup. A query starting with `@` (`@CacheEvict`) resolves the name after it, and the methods an annotation or a TypeScript/JavaScript decorator is written on are listed in `references` (knot 1.30.0). Identify callers, dead code, and perform impact analysis. Rows carry `repo_name` / `target_repo_name` (knot 1.8.1), so callers are self-labeling. The response always reports the true pre-truncation target count in `resolution.total_targets` and whether the relationship buckets are only a sample in `resolution.truncated`; `max_targets` (default 25, max 500) is the opt-in path to the full impact set. Since knot 1.11.5 the response also carries a `dispatched_calls` bucket: callers whose `CALLS` edge is statically bound to an override of the target (or to a supertype method it overrides), each row naming the method it is bound to. Since knot 1.12.0 a `routes_to` bucket lists the HTTP endpoints (JAX-RS / Spring MVC, Java and Kotlin) served by the target handler, so a handler reached only over HTTP is not reported as unused. An `http_calls` bucket lists the HTTP client calls (Feign, RestTemplate, WebClient, …; heuristic) that hit those endpoints. An entity the repository does not declare, such as a method of a library, is looked up in the **registered** repositories it depends on, up to three levels away and never through one that is not registered. `resolution.targets[]` then belongs to them, only the references made from `:id` are listed, and `resolution.in_dependencies_of` names it.
 - **`GET /api/repos/:id/explore?path=...`**: File anatomy inspection. Quickly see all classes, interfaces, methods, and functions in a specific file.
 - **`GET /api/repos/:id/deps?max_depth=...&reverse=...`**: View repository dependencies (transitive and reverse) across the indexed ecosystem. Returns an object `{"dependencies": [{"repo_name": "lib", "depth": 2, "via": "mid"}, {"repo_name": "mid", "depth": 1, "via": null}], "diagnostics": {...} | null, "depth": {...}}`. The `dependencies` field is a flat array listing each reachable repository once on its shortest path, with `depth` (hops from the queried repository, starting at 1) and `via` (`null` for direct dependencies, or the parent repository on the shortest path for transitive ones; knot 1.32.0). In MCP `list_repo_dependencies`, transitive dependencies render nested under the repository they come through. When dependencies are empty, `diagnostics` explains why (e.g. declared dependencies that resolve to no indexed repo, stale graph, or unindexed repo), achieving parity with `list_repo_dependencies`. Depth clamping is surfaced explicitly in `depth`.
@@ -1134,9 +1171,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, use the release tag in the URL (e.g. `v0.28.1`):
+For a specific version, use the release tag in the URL (e.g. `v0.28.2`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.28.1/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.28.2/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)
