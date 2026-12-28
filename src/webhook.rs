@@ -105,7 +105,7 @@ pub fn decide_webhook_action(
     };
     let pushed = match provider {
         Provider::GitHub | Provider::GitLab => match payload.get("ref").and_then(|r| r.as_str()) {
-            Some(r) => vec![r.to_string()],
+            Some(r) => vec![Pushed::Ref(r.to_string())],
             None => return WebhookAction::Sync,
         },
         Provider::Bitbucket => match bitbucket_pushed_refs(&payload) {
@@ -115,14 +115,13 @@ pub fn decide_webhook_action(
     };
     let heads = format!("refs/heads/{branch}");
     let tags = format!("refs/tags/{branch}");
-    let is_tracked = |r: &str| match tracked {
-        // A Bitbucket change of unknown type is reported by its name alone.
-        _ if provider == Provider::Bitbucket && r == branch => true,
-        Some(TrackedKind::Branch) => r == heads,
-        Some(TrackedKind::Tag) => r == tags,
-        None => r == heads || r == tags,
+    let is_tracked = |pushed: &Pushed| match (pushed, tracked) {
+        (Pushed::Name(name), _) => name == branch,
+        (Pushed::Ref(r), Some(TrackedKind::Branch)) => *r == heads,
+        (Pushed::Ref(r), Some(TrackedKind::Tag)) => *r == tags,
+        (Pushed::Ref(r), None) => *r == heads || *r == tags,
     };
-    if pushed.iter().any(|r| is_tracked(r)) {
+    if pushed.iter().any(is_tracked) {
         return WebhookAction::Sync;
     }
     let tracked_ref = match tracked {
@@ -130,25 +129,37 @@ pub fn decide_webhook_action(
         Some(TrackedKind::Tag) => tags.as_str(),
         None => branch,
     };
+    let pushed: Vec<_> = pushed
+        .iter()
+        .map(|(Pushed::Ref(r) | Pushed::Name(r))| r.as_str())
+        .collect();
     WebhookAction::Ignore(format!(
         "push to '{}' ignored: the repository tracks '{tracked_ref}'",
         pushed.join("', '")
     ))
 }
 
-/// The refs a Bitbucket push updated, from `push.changes[].new`: its `name`,
-/// as `refs/heads/<name>` or `refs/tags/<name>` when its `type` is `branch`
-/// or `tag`. `new` is null for a deleted ref. `None` when there is no list.
-fn bitbucket_pushed_refs(payload: &serde_json::Value) -> Option<Vec<String>> {
+/// What a push updated.
+enum Pushed {
+    /// A full ref, `refs/heads/<name>` or `refs/tags/<name>`.
+    Ref(String),
+    /// A branch or a tag of this name, whichever it is.
+    Name(String),
+}
+
+/// What a Bitbucket push updated, from `push.changes[].new`: the ref its
+/// `name` and `type` (`branch` or `tag`) make, or its name alone without a
+/// type. `new` is null for a deleted ref. `None` when there is no list.
+fn bitbucket_pushed_refs(payload: &serde_json::Value) -> Option<Vec<Pushed>> {
     let changes = payload.pointer("/push/changes")?.as_array()?;
     let refs = changes
         .iter()
         .filter_map(|c| {
             let name = c.pointer("/new/name")?.as_str()?;
             Some(match c.pointer("/new/type").and_then(|t| t.as_str()) {
-                Some("branch") => format!("refs/heads/{name}"),
-                Some("tag") => format!("refs/tags/{name}"),
-                _ => name.to_string(),
+                Some("branch") => Pushed::Ref(format!("refs/heads/{name}")),
+                Some("tag") => Pushed::Ref(format!("refs/tags/{name}")),
+                _ => Pushed::Name(name.to_string()),
             })
         })
         .collect();
@@ -334,6 +345,32 @@ mod tests {
             decide_bb(mixed, Some(TrackedKind::Branch)),
             WebhookAction::Sync
         );
+    }
+
+    /// Issue #107: the name of a change without a type is that of a branch or
+    /// a tag, never a full ref.
+    #[test]
+    fn test_bitbucket_name_without_a_type_is_no_full_ref() {
+        for name in ["refs/heads/main", "refs/tags/main"] {
+            let body = serde_json::json!({"push": {"changes": [{"new": {"name": name}}]}});
+            for (tracked, tracks) in [
+                (Some(TrackedKind::Branch), "refs/heads/main"),
+                (Some(TrackedKind::Tag), "refs/tags/main"),
+                (None, "main"),
+            ] {
+                assert_eq!(
+                    decide_tracking(
+                        Provider::Bitbucket,
+                        Some("repo:push"),
+                        body.clone(),
+                        tracked
+                    ),
+                    WebhookAction::Ignore(format!(
+                        "push to '{name}' ignored: the repository tracks '{tracks}'"
+                    ))
+                );
+            }
+        }
     }
 
     #[test]
