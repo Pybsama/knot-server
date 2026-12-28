@@ -265,8 +265,8 @@ pub struct RegisterRepoRequest {
     #[serde(default = "default_branch")]
     pub branch: String,
     /// Shared secret for webhook signature validation (HMAC-SHA256), or the
-    /// GitLab token. Omit it to register without webhooks: an empty or
-    /// whitespace-only secret is rejected.
+    /// GitLab token. Omit it to register without webhooks: a secret that is
+    /// empty, or starts or ends with whitespace, is rejected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub webhook_secret: Option<String>,
 }

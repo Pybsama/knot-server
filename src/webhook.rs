@@ -16,10 +16,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     result == 0
 }
 
-pub fn validate_gitlab_token(header_value: &str, secret: &str) -> bool {
-    let header_bytes = header_value.as_bytes();
-    let secret_bytes = secret.as_bytes();
-    constant_time_eq(header_bytes, secret_bytes)
+/// Whether the token GitLab sent is the secret. In bytes, since a header with
+/// letters beyond ASCII does not read as text (issue #108).
+pub fn validate_gitlab_token(header_value: &[u8], secret: &str) -> bool {
+    constant_time_eq(header_value, secret.as_bytes())
 }
 
 fn validate_prefixed_hmac_sha256(header: &str, body: &[u8], secret: &str, prefix: &str) -> bool {
@@ -181,21 +181,21 @@ mod tests {
     #[test]
     fn test_gitlab_token_validation_success() {
         let secret = "my-webhook-secret";
-        let header_value = "my-webhook-secret";
+        let header_value = b"my-webhook-secret";
         assert!(validate_gitlab_token(header_value, secret));
     }
 
     #[test]
     fn test_gitlab_token_validation_failure() {
         let secret = "my-webhook-secret";
-        let header_value = "wrong-token";
+        let header_value = b"wrong-token";
         assert!(!validate_gitlab_token(header_value, secret));
     }
 
     #[test]
     fn test_gitlab_token_empty_secret() {
-        assert!(!validate_gitlab_token("anything", ""));
-        assert!(!validate_gitlab_token("", "secret"));
+        assert!(!validate_gitlab_token(b"anything", ""));
+        assert!(!validate_gitlab_token(b"", "secret"));
     }
 
     #[test]

@@ -139,9 +139,9 @@ fn check_credential<'a>(
     secret: &str,
 ) -> Result<Credential<'a>, HandlerError> {
     let span = tracing::Span::current();
-    if let Some(token) = headers.get("X-Gitlab-Token").and_then(|v| v.to_str().ok()) {
+    if let Some(token) = headers.get("X-Gitlab-Token") {
         span.record("provider", "gitlab");
-        if crate::webhook::validate_gitlab_token(token, secret) {
+        if crate::webhook::validate_gitlab_token(token.as_bytes(), secret) {
             return Ok(Credential::GitLabToken);
         }
         return Err(unauthorized("Invalid GitLab webhook token"));
@@ -546,6 +546,28 @@ mod tests {
             assert_eq!(status, want, "{id}");
         }
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Issue #108: a GitLab token with letters beyond ASCII is compared like
+    /// any other.
+    #[tokio::test]
+    async fn test_gitlab_token_beyond_ascii() {
+        let (_dir, state, mut rx) = state_with_repo().await;
+        let mut repo = state.registry.get("hooked").unwrap();
+        repo.webhook_secret = Some("contraseña".into());
+        state.registry.lock().unwrap().add_or_replace(repo).unwrap();
+        let body = push_body(Provider::GitLab, "main");
+        for (token, want) in [
+            ("contraseñas", StatusCode::UNAUTHORIZED),
+            ("contrasena", StatusCode::UNAUTHORIZED),
+            ("contraseña", StatusCode::ACCEPTED),
+        ] {
+            let mut headers = signed(Provider::GitLab, "Push Hook", &body);
+            let sent = HeaderValue::from_bytes(token.as_bytes()).unwrap();
+            headers.insert("X-Gitlab-Token", sent);
+            assert_eq!(deliver(&state, headers, &body).await, want, "{token}");
+            assert_eq!(rx.try_recv().is_ok(), want == StatusCode::ACCEPTED);
+        }
     }
 
     /// Issue #41: a body that stalls gives its turn up after the timeout.

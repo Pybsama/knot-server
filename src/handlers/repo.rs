@@ -60,7 +60,7 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty or only whitespace", body = ErrorResponse),
+        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty, or starts or ends with whitespace", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. A re-registration that only swaps a local working tree for its own `.git`, or back, keeps the index: its Clone replaces the checkout and indexes only the files whose content differs, provided the repository was indexed, no clean sync is pending and its saved index state loads. Until that Clone succeeds, registering the same URL again keeps the index too. The response message indicates whether the call was a fresh registration or a re-registration."
@@ -198,6 +198,17 @@ fn validate_register_request(
             StatusCode::BAD_REQUEST,
             "webhook_secret cannot be empty or only whitespace; omit it to register \
              without webhooks",
+        )));
+    }
+    // HTTP drops it from the header GitLab's token comes in (issue #108).
+    if body
+        .webhook_secret
+        .as_deref()
+        .is_some_and(|secret| secret.trim() != secret)
+    {
+        return Err(HandlerError::from(error_response(
+            StatusCode::BAD_REQUEST,
+            "webhook_secret cannot start or end with whitespace: no GitLab token would match it",
         )));
     }
 
@@ -752,6 +763,35 @@ mod tests {
         let one =
             json_body(get_repo_handler(State(state.clone()), Path("blank".into())).await).await;
         assert_eq!(one["has_webhook_secret"], false);
+    }
+
+    /// Issue #108: a secret that no GitLab token could match is rejected; one
+    /// with spaces or letters beyond ASCII inside is not.
+    #[tokio::test]
+    async fn test_webhook_secret_has_no_outer_whitespace() {
+        let dir = TempDir::new().unwrap();
+        let (state, mut job_rx) = create_test_state_with_rx(dir.path()).await;
+        for (secret, want) in [
+            (" padded ", StatusCode::BAD_REQUEST),
+            ("newline\n", StatusCode::BAD_REQUEST),
+            ("\ttab", StatusCode::BAD_REQUEST),
+            ("contraseña con espacios", StatusCode::ACCEPTED),
+        ] {
+            let mut body = request("git@github.com:org/padded.git", None);
+            body.webhook_secret = Some(secret.into());
+            let response = register_repo_handler(State(state.clone()), Json(body)).await;
+            assert_eq!(response.status(), want, "{secret:?}");
+            if want == StatusCode::BAD_REQUEST {
+                let json = json_body(response).await;
+                let error = json["error"].as_str().unwrap();
+                assert!(error.contains("whitespace"), "{json}");
+                assert!(
+                    !error.contains(secret.trim()),
+                    "the secret is shown: {json}"
+                );
+                assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
+            }
+        }
     }
 
     /// Issue #51: both routes report the knot version of the last rebuild,
