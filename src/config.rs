@@ -558,6 +558,27 @@ mod tests {
         assert!(password.unwrap().is_hide_env_values_set());
     }
 
+    /// Issue #109: the server reads every variable docker-compose.yml sets.
+    #[test]
+    fn test_docker_compose_sets_variables_the_server_reads() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docker-compose.yml");
+        let compose = std::fs::read_to_string(path).unwrap();
+        let set: Vec<&str> = compose
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix("- KNOT_"))
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        assert!(set.contains(&"SERVER_NEO4J_USER"), "{set:?}");
+        let command = ServerConfig::command();
+        let read: Vec<_> = command
+            .get_arguments()
+            .filter_map(|arg| arg.get_env()?.to_str()?.strip_prefix("KNOT_"))
+            .collect();
+        for name in set {
+            assert!(read.contains(&name), "nothing reads KNOT_{name}");
+        }
+    }
+
     #[test]
     fn test_mcp_enabled_default_true() {
         assert!(parse_args(&[]).mcp_enabled);

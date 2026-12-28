@@ -13,7 +13,7 @@ services:
       - KNOT_WORKSPACE_DIR=/var/lib/knot/repos
       - KNOT_SERVER_QDRANT_URL=http://qdrant:6334
       - KNOT_SERVER_NEO4J_URI=bolt://neo4j:7687
-      - KNOT_NEO4J_USER=neo4j
+      - KNOT_SERVER_NEO4J_USER=neo4j
     # Change this password for production deployments
       - KNOT_NEO4J_PASSWORD=knot_secret_password
       # SSH agent forwarding — required for passphrase-protected keys (common in corporate environments)
