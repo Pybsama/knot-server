@@ -33,7 +33,8 @@
 #      entities of a file that a push deletes, and a link in its .knot to a
 #      file outside does not get that file overwritten (#105).
 #   J. A working tree registered by a path or file:// URL ending in '/' gets
-#      the directory's id and is indexed (#31).
+#      the directory's id and is indexed (#31), and the knot-server-index
+#      skill finds it registered (#119).
 #   K. /graph/repos with the default direction labels a consumer 'dependent'
 #      and a library 'dependency' (#29).
 #   L. The class overview lifts a method call onto the class of the called
@@ -44,7 +45,7 @@
 #      committed symlink, and a constants file and an application config
 #      left untracked in the checkout by .gitignore, never reach endpoints,
 #      client calls or any entity, even when a sync re-parses their readers
-#      (knot#85, knot#86).
+#      (knot#85, knot#86). The sync removes the untracked ones (#114).
 #   O. this.m() bound to a grandparent's method keeps its CALLS edge after a
 #      sync re-indexes only the subclass (knot#89).
 #   P. A .csproj follows a push editing only its Directory.Packages.props,
@@ -398,6 +399,13 @@ echo -e "\n${CYAN}Test J: a path or file:// URL ending in '/' registers under th
 register_url() {
     register_json "$(jq -n --arg url "$1" '{url: $url, branch: "main"}')"
 }
+# skill_lookup <dir>: what step 2 of the knot-server-index skill prints in <dir>.
+skill_lookup() {
+    local step
+    step=$(sed -n '/^## 2\. /,/^## 3\. /p' "$PROJECT_ROOT/skills/knot-server-index/SKILL.md" |
+        sed -n '/^```bash$/,/^```$/p' | sed '/^```/d')
+    (cd "$1" && KNOT_SERVER_URL="$BASE_URL" bash -c "$step")
+}
 for URL in "$FIXTURE_DIR/worktree/" "file://$FIXTURE_DIR/worktree/"; do
     BEFORE=$(curl -sf "$BASE_URL/api/repos/$WT_ID" | jq -r '.last_indexed // ""')
     sleep 1 # last_indexed has a 1 s granularity
@@ -408,6 +416,7 @@ for URL in "$FIXTURE_DIR/worktree/" "file://$FIXTURE_DIR/worktree/"; do
     else
         fail "the re-registration through $URL indexed the working tree"
     fi
+    expect "$(skill_lookup "$FIXTURE_DIR/worktree")" = "$WT_ID indexed" "the knot-server-index skill finds it registered"
 done
 expect "$(neo4j_entity_count "$WT_ID" "$WT_EDIT")" -ge 1 "the working tree's entities are back"
 
@@ -512,8 +521,7 @@ echo "  registered as '$RL_ID'"
 wait_indexed "$RL_ID" || exit 1
 expect "$(endpoint_names "$RL_ID")" = "GET /<Ignored.BASE>/orders,GET /<Linked.BASE>/orders,GET /tracked/orders" \
     "clone: the symlinked constant keeps its placeholder, the tracked one resolves"
-# The checkout keeps untracked files across syncs (git pull), so a file
-# .gitignore keeps out of git can still sit next to the tracked ones.
+# Files that .gitignore keeps out of git, next to the tracked ones.
 mkdir -p "$WORKSPACE_DIR/$RL_ID/src/main/resources"
 printf 'package com.qa.leak;\n\npublic final class Ignored {\n    public static final String BASE = "/ignored-marker";\n}\n' \
     > "$WORKSPACE_DIR/$RL_ID/src/main/java/com/qa/leak/Ignored.java"
@@ -527,11 +535,11 @@ if sync_and_wait "$RL_ID"; then
 else
     fail "sync re-parsing the controller and the client completed"
 fi
-if [ -f "$WORKSPACE_DIR/$RL_ID/src/main/java/com/qa/leak/Ignored.java" ] &&
-    [ -f "$WORKSPACE_DIR/$RL_ID/src/main/resources/application-local.yml" ]; then
-    pass "the gitignored files stayed in the checkout through the sync"
+if [ -e "$WORKSPACE_DIR/$RL_ID/src/main/java/com/qa/leak/Ignored.java" ] ||
+    [ -e "$WORKSPACE_DIR/$RL_ID/src/main/resources/application-local.yml" ]; then
+    fail "the sync removes the gitignored files from the checkout"
 else
-    fail "the gitignored files stayed in the checkout through the sync"
+    pass "the sync removes the gitignored files from the checkout"
 fi
 expect "$(endpoint_names "$RL_ID")" = "GET /<Ignored.BASE>/orders-v2,GET /<Linked.BASE>/orders-v2,GET /tracked/orders-v2" \
     "sync: the gitignored and symlinked constants keep their placeholders"

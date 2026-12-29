@@ -8,6 +8,10 @@
 # 3. Cross-node progress visibility (BUG-3 fix)
 # 4. Terminal coherence and cleanup
 # 5. Batch endpoint indifferent access
+# 6. A node that indexed a repository before reports another node's run of it,
+#    not its own old one (#113)
+# 7. A node drops its gauges of a repository that another node deleted and
+#    registered again under the same id (#115)
 
 # set -e
 set -u
@@ -150,6 +154,20 @@ EOF
     rm -rf "$tmp"
 }
 
+# Push as many files again to it, so that its next sync takes a while.
+grow_fixture_repo() {
+    local bare="$FIXTURES_ROOT/$1.git"
+    local tmp="$FIXTURES_ROOT/$1-tmp"
+    git clone -q -b main "$bare" "$tmp"
+    for i in {201..400}; do
+        printf 'public class Sample%s {\n    public int more() {\n        return %s;\n    }\n}\n' "$i" "$i" > "$tmp/Sample$i.java"
+    done
+    git -C "$tmp" add .
+    git -C "$tmp" -c user.email=test@example.com -c user.name="Test User" commit -qm "More files"
+    git -C "$tmp" push -q origin main
+    rm -rf "$tmp"
+}
+
 create_fixture_repo "alpha"
 create_fixture_repo "beta"
 
@@ -210,6 +228,8 @@ curl -s -X POST "$BASE_A/api/repos" \
     -H "Content-Type: application/json" \
     -d "{\"id\": \"beta\", \"url\": \"$FIXTURES_ROOT/beta.git\", \"auth_type\": \"ssh\"}" > /dev/null
 
+# A sync with nothing to index is over before node A can look at it.
+grow_fixture_repo "alpha"
 sleep 1
 # Trigger A (for beta) and B (for alpha) concurrently
 curl -s -X POST "$BASE_A/api/repos/beta/sync" > /dev/null &
@@ -241,7 +261,9 @@ for i in {1..90}; do
     STAGE_ALPHA_A=$(echo "$PROG_BATCH_A" | jq -r '.repos[] | select(.repo_id=="alpha") | .stage')
     STAGE_ALPHA_B=$(echo "$PROG_BATCH_B" | jq -r '.repos[] | select(.repo_id=="alpha") | .stage')
 
-    if [ "$STAGE_ALPHA_A" != "null" ] && [ -n "$STAGE_ALPHA_A" ] && [ "$STAGE_ALPHA_A" != "idle" ]; then
+    # A completed run of a repository being indexed is an old one of node A (#113).
+    if [ "$STATUS_ALPHA_A" = "indexing" ] && [ -n "$STAGE_ALPHA_A" ] &&
+        [ "$STAGE_ALPHA_A" != "idle" ] && [ "$STAGE_ALPHA_A" != "completed" ]; then
         SEEN_NONZERO_ON_A=1
     fi
     # debugging log
@@ -308,3 +330,76 @@ if [ "$SNAPSHOT_GONE" -eq 1 ]; then
 else
     fail "Snapshot file still exists (A: $LAST_STATUS_A, B: $LAST_STATUS_B)"
 fi
+
+# --- SCENARIO 6: a repository that both nodes have run (#113) ---
+echo -e "\n${CYAN}Scenario 6: A node that indexed a repository before reports another node's run of it${NC}"
+GROWN="$FIXTURES_ROOT/grown"
+# grown_files <first> <last>: files of a working tree, with four functions each.
+grown_files() {
+    local i j
+    mkdir -p "$GROWN"
+    for i in $(seq "$1" "$2"); do
+        for j in 1 2 3 4; do printf 'def grown_%s_%s():\n    return %s\n\n\n' "$i" "$j" "$j"; done > "$GROWN/f$i.py"
+    done
+}
+grown_indexed() {
+    for _ in {1..240}; do
+        [ "$(curl -s "$1/api/repos/grown" | jq -r .status)" = indexed ] && return 0
+        sleep 0.5
+    done
+    return 1
+}
+register_grown() {
+    curl -s -o /dev/null -X POST "$1/api/repos" -H "Content-Type: application/json" -d "{\"url\": \"$GROWN\"}"
+}
+progress_of_grown() {
+    curl -s "$1/api/repos/grown/progress" | jq -r '"\(.status) \(.stage) \(.total_files)"'
+}
+grown_files 1 3
+register_grown "$BASE_A"
+grown_indexed "$BASE_A" || fail "Node A indexes the repository"
+assert_status "$(progress_of_grown "$BASE_A")" "indexed completed 3" "Node A reports the run it has just made"
+BEFORE=$(curl -s "$BASE_A/api/repos/grown" | jq -r .last_indexed)
+grown_files 4 400
+sleep 1 # last_indexed has a 1 s granularity
+curl -s -o /dev/null -X POST "$BASE_B/api/repos/grown/sync"
+LIVE_ON_A=0
+STALE_ON_A=0
+for _ in {1..600}; do
+    PROGRESS_A=$(progress_of_grown "$BASE_A")
+    case "$PROGRESS_A" in
+        "indexing completed 3") STALE_ON_A=$((STALE_ON_A + 1)) ;;
+        "indexing "*" 397") LIVE_ON_A=$((LIVE_ON_A + 1)) ;;
+    esac
+    LAST=$(curl -s "$BASE_B/api/repos/grown" | jq -r 'select(.status == "indexed") | .last_indexed')
+    if [ -n "$LAST" ] && [ "$LAST" != "$BEFORE" ]; then break; fi
+    sleep 0.1
+done
+if [ "$LIVE_ON_A" -gt 0 ] && [ "$STALE_ON_A" -eq 0 ]; then
+    pass "Node A reported the run of node B while it went on"
+else
+    fail "Node A reported the run of node B while it went on (live: $LIVE_ON_A, its own old run: $STALE_ON_A)"
+fi
+# The snapshot that node A read is removed a moment after the run.
+for _ in {1..20}; do
+    [ "$(progress_of_grown "$BASE_A")" = "indexed completed 397" ] || break
+    sleep 0.5
+done
+assert_status "$(progress_of_grown "$BASE_A")" "indexed idle 0" "Node A does not report its own old run after it"
+assert_status "$(progress_of_grown "$BASE_B")" "indexed completed 397" "Node B reports the run it has made"
+assert_status "$(curl -s "$BASE_A/api/progress" | jq -r '.repos[] | select(.repo_id == "grown") | .stage')" "idle" \
+    "The batch route of node A agrees"
+
+# --- SCENARIO 7: a repository deleted and registered again on another node (#115) ---
+echo -e "\n${CYAN}Scenario 7: A node drops the gauges of a registration that another node replaced${NC}"
+grown_gauges() {
+    curl -s "$1/metrics" | grep -c '^knot_indexing_\(total_files\|last_success_timestamp_seconds\){[^}]*repo_id="grown"'
+}
+assert_status "$(grown_gauges "$BASE_A")" "2" "Node A exports the gauges of the run it made"
+curl -s -o /dev/null -X DELETE "$BASE_B/api/repos/grown"
+rm -rf "$GROWN"
+grown_files 1 2
+register_grown "$BASE_B"
+grown_indexed "$BASE_B" || fail "Node B indexes the new registration"
+assert_status "$(grown_gauges "$BASE_A")" "0" "Node A exports none for the registration made since"
+assert_status "$(grown_gauges "$BASE_B")" "2" "Node B exports those of its own run"

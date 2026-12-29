@@ -875,6 +875,57 @@ CODE=$(curl -s -w "%{http_code}" -o /dev/null -X POST "$BASE_URL/api/webhook/$SI
     -d '{"ref":"refs/heads/main"}')
 if [ "$CODE" = "202" ]; then echo -e "${GREEN}PASS${NC}"; else echo -e "${RED}FAIL${NC} — got $CODE"; exit 1; fi
 
+# Test K2: a request that an extractor refuses never reaches its handler (#118).
+# Every operation of openapi.json gets an id that is not UTF-8 and each of its
+# query parameters twice, and those that read a body some they cannot take.
+echo -e "\n${CYAN}Test K2: Refused requests answer what openapi.json declares${NC}"
+curl -sf "$BASE_URL/api-docs/openapi.json" > "$TMP/openapi.json"
+REFUSED=0
+UNDECLARED=""
+# expect_declared <method> <path in openapi.json> <path> [curl option]...
+expect_declared() {
+    local method="$1" template="$2" path="$3" answer declared
+    shift 3
+    answer=$(curl -s -m 10 -o /dev/null -w '%{http_code} %{content_type}' \
+        -X "$method" "$BASE_URL$path" "$@") || true
+    declared=$(jq -r --arg p "$template" --arg m "$method" --arg s "${answer%% *}" \
+        '.paths[$p][$m | ascii_downcase].responses[$s] | if . then "\($s) \(.content // {} | keys | join(","))" else "no such status" end' \
+        "$TMP/openapi.json")
+    REFUSED=$((REFUSED + 1))
+    if [[ "$answer" != 4* ]] || [ "$answer" != "$declared" ]; then
+        UNDECLARED+="  $method $path $* -> $answer, declared: $declared"$'\n'
+    fi
+}
+while IFS=$'\t' read -r METHOD TEMPLATE PARAMS; do
+    if [[ "$TEMPLATE" == *"{id}"* ]]; then
+        expect_declared "$METHOD" "$TEMPLATE" "${TEMPLATE/\{id\}/%FF}"
+    fi
+    for PARAM in $PARAMS; do
+        expect_declared "$METHOD" "$TEMPLATE" "${TEMPLATE/\{id\}/$REPO_ID}?$PARAM=1&$PARAM=1"
+    done
+done < <(jq -r '.paths | to_entries[] | .key as $path | .value | to_entries[]
+    | [(.key | ascii_upcase), $path, ([.value.parameters[]? | select(.in == "query").name] | join(" "))]
+    | @tsv' "$TMP/openapi.json")
+AS_JSON=(-H "Content-Type: application/json" -H "Accept: application/json")
+head -c 3000000 /dev/zero > "$TMP/3mb"
+head -c 27000000 /dev/zero > "$TMP/27mb"
+expect_declared POST /api/repos /api/repos "${AS_JSON[@]}" -d '{}'
+expect_declared POST /api/repos /api/repos "${AS_JSON[@]}" -d '{bad'
+expect_declared POST /api/repos /api/repos -H "Content-Type: text/plain" -d '{"url": "/x"}'
+expect_declared POST /api/repos /api/repos "${AS_JSON[@]}" --data-binary "@$TMP/3mb"
+expect_declared GET /mcp /mcp
+expect_declared POST /mcp /mcp "${AS_JSON[@]}" -d '{bad'
+expect_declared POST /mcp /mcp "${AS_JSON[@]}" --data-binary "@$TMP/3mb"
+expect_declared POST "/api/webhook/{id}" "/api/webhook/$SIGTEST_ID" \
+    -H "X-Gitlab-Token: test-secret-123" --data-binary "@$TMP/27mb"
+if [ "$REFUSED" -gt 50 ] && [ -z "$UNDECLARED" ]; then
+    echo -e "${GREEN}PASS${NC} — $REFUSED refusals, each with a declared status and media type"
+else
+    echo -e "${RED}FAIL${NC} — of $REFUSED refusals, these are not declared:"
+    echo "$UNDECLARED"
+    exit 1
+fi
+
 # Test L: Duplicate registration → 202 (upsert / re-register)
 echo -e "\n${CYAN}Test L: Duplicate registration → 202 (upsert)${NC}"
 curl -s -o /dev/null -X POST "$BASE_URL/api/repos" \

@@ -49,6 +49,12 @@
 #      nests transitive deps under their parent, reverse traversal matches on
 #      both surfaces, and truly empty results still carry diagnostics
 #      (knot#173, #71).
+#  BD. A consumer is linked, over REST and /mcp, to a Maven project that takes
+#      its groupId from its parent, and to the crate and the npm package it
+#      renames, not to the repositories called like the alias, nor to a Gradle
+#      dependency in a comment. A function of that npm package has its caller,
+#      `workspace = true` has the version of the workspace, and a commented
+#      stage of a Jenkinsfile is no entity (knot 1.39.1, #120).
 #  AN. A file deleted by one sync and restored by a later one gets back the
 #      CALLS of the unchanged file that uses it (knot 1.33.0, knot#182).
 #  AV. A TypeScript function exported as default and imported under another
@@ -67,6 +73,14 @@
 #      homonym in its own file (knot 1.39.0, knot#253, #112).
 #  BA. Two methods of a file with the same name keep their callers when a sync
 #      finds that they have changed places (knot 1.39.0, #112).
+#  BE. In Python, a decorator read from an object is not a call to a function
+#      of that name, calls on the `as` name of a `with` and on what a method
+#      annotated Self returns have their caller, a function keeps its imports
+#      to itself, and an attribute of a function is not a method of a class
+#      (knot 1.39.1, #120).
+#  BF. On the server of AW, a run that rebuilds a consumer before a library it
+#      is newly linked to names both, and the consumer's missing call is back
+#      after a clean sync of it (#121). The run of AW names none.
 #  AY. On the server of AW, a dry run gives the file extensions of each
 #      repository, a file without declarations included, and starts nothing
 #      (#104).
@@ -713,6 +727,65 @@ else
     fail "the depschain-lib/mid/app repositories are indexed"
 fi
 
+# ── Test BD: dependencies that manifests rename, inherit or comment out (knot 1.39.1, #120) ──
+echo -e "\n${CYAN}Test BD: a consumer is linked to what its manifests really depend on${NC}"
+# bd_file <path under the fixtures> <line>...
+bd_file() {
+    mkdir -p "$(dirname "$FIXTURE_DIR/$1")"
+    printf '%s\n' "${@:2}" > "$FIXTURE_DIR/$1"
+}
+# The libraries, and the homonyms of the aliases.
+bd_file bdparent/pom.xml '<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.bd</groupId>' \
+    '<artifactId>base</artifactId><version>4.2</version></parent><artifactId>bd-parent</artifactId></project>'
+bd_file bdnet/Cargo.toml '[package]' 'name = "acme-net"' 'version = "1.0.0"' 'edition = "2021"'
+bd_file bdwire/Cargo.toml '[package]' 'name = "wire"' 'version = "1.0.0"' 'edition = "2021"'
+bd_file bduikit/package.json '{ "name": "@acme/ui-kit", "version": "1.0.0" }'
+bd_file bduikit/index.ts 'export function drawPanel() {}'
+bd_file bdkit/package.json '{ "name": "kit", "version": "1.0.0" }'
+bd_file bdkit/index.ts 'export function drawPanel() {}'
+for BD_REPO in bdlive bddead; do
+    bd_file $BD_REPO/build.gradle "group = 'com.bd'"
+    bd_file $BD_REPO/settings.gradle "rootProject.name = '$BD_REPO'"
+done
+# The consumer.
+bd_file bdshop/jvm/pom.xml '<project><modelVersion>4.0.0</modelVersion><groupId>com.shop</groupId><artifactId>shop</artifactId>' \
+    '<version>1.0.0</version><dependencies><dependency><groupId>com.bd</groupId><artifactId>bd-parent</artifactId>' \
+    '<version>4.2</version></dependency></dependencies></project>'
+bd_file bdshop/rust/Cargo.toml '[workspace]' 'members = ["till"]' '' '[workspace.dependencies]' 'serde = "1.0"'
+bd_file bdshop/rust/till/Cargo.toml '[package]' 'name = "till"' 'version = "0.1.0"' 'edition = "2021"' '' \
+    '[dependencies]' 'serde = { workspace = true }' 'wire = { package = "acme-net", version = "1" }'
+bd_file bdshop/web/package.json '{ "name": "shop-web", "version": "1.0.0", "dependencies": { "kit": "npm:@acme/ui-kit@^1.0.0" } }'
+bd_file bdshop/web/main.ts 'import { drawPanel } from "kit";' 'export function renderPage() { drawPanel(); }'
+bd_file bdshop/gradle/build.gradle 'dependencies {' "    implementation 'com.bd:bdlive:1.0'" '    /*' \
+    "    implementation 'com.bd:bddead:1.0'" '    */' '}'
+bd_file bdshop/Jenkinsfile 'pipeline {' '  stages {' "    stage('Build') { steps { sh 'make' } }" '    /*' \
+    "    stage('Retired') { steps { sh 'make old' } }" '    */' '  }' '}'
+BD_INDEXED=true
+for BD_REPO in bdparent bdnet bdwire bduikit bdkit bdlive bddead bdshop; do
+    register_repo "$FIXTURE_DIR/$BD_REPO" > /dev/null && wait_indexed "$BD_REPO" || BD_INDEXED=false
+done
+if [ "$BD_INDEXED" = true ]; then
+    bd_deps() {
+        curl -sf --max-time 60 "$BASE_URL/api/repos/$1/deps?max_depth=1${2:-}" |
+            jq -r '[.dependencies[].repo_name] | sort | join(",")'
+    }
+    expect "$(bd_deps bdshop)" = bdlive,bdnet,bdparent,bduikit "the consumer depends on these four, and on no homonym"
+    expect "$(bd_deps bdparent '&reverse=true')" = bdshop "the project without a groupId of its own has its consumer"
+    expect "$(mcp_list_deps_text bdshop 1 false | grep -o 'bd[a-z]*' | grep -v bdshop | sort -u | paste -sd,)" \
+        = bdlive,bdnet,bdparent,bduikit "/mcp lists the same ones"
+    expect "$(curl -sf --max-time 60 "$BASE_URL/api/callers?entity=drawPanel" |
+        jq -r '[.calls[]? | "\(.name)@\(.repo_name)>\(.target_repo_name)"] | join(",")')" = "renderPage@bdshop>bduikit" \
+        "the function of the renamed npm package has the caller, and its homonym none"
+    expect "$(neo4j_query_rows "MATCH (e:Entity {repo_name: 'bdshop', kind: 'build_dependency'}) WHERE e.name CONTAINS 'serde' RETURN e.name")" \
+        = serde:1.0 "a dependency with workspace = true has the version of the workspace"
+    expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: 'bdshop'}) WHERE e.file_path = 'Jenkinsfile' AND e.name CONTAINS 'Build' RETURN count(e) > 0")" \
+        = true "a stage of the Jenkinsfile is an entity"
+    expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: 'bdshop'}) WHERE e.name CONTAINS 'Retired' RETURN count(e)")" = 0 \
+        "and one in a comment is none"
+else
+    fail "the libraries, their homonyms and the consumer are indexed"
+fi
+
 # ── Test AN: a deleted file restored by a later sync (knot 1.33.0, knot#182) ──
 echo -e "\n${CYAN}Test AN: a file deleted by one sync and restored by a later one gets its callers back${NC}"
 LE="$FIXTURE_DIR/lostedge"
@@ -815,6 +888,80 @@ else
     fail "the repository of the methods with one name is indexed"
 fi
 
+# ── Test BE: what a Python call is made on (knot 1.39.1, knot#262, knot#267 to knot#269, #120) ──
+echo -e "\n${CYAN}Test BE: Python decorators, context managers, Self and imports are bound to what they name${NC}"
+BE="$FIXTURE_DIR/pycalls"
+mkdir -p "$BE"
+cat > "$BE/store.py" <<'PY'
+from contextlib import contextmanager
+from typing import Iterator, Self
+
+class Repo:
+    def persist(self): return 1
+
+class Query:
+    def narrow(self, key) -> Self: return self
+    def fetch(self): return 2
+
+class Homonym:
+    def persist(self): return 3
+    def fetch(self): return 4
+
+@contextmanager
+def opened() -> Iterator[Repo]:
+    yield Repo()
+PY
+cat > "$BE/use.py" <<'PY'
+from store import Query, opened
+
+def save_all():
+    with opened() as h:
+        h.persist()
+
+def fetch_all():
+    Query().narrow(1).fetch()
+PY
+cat > "$BE/api.py" <<'PY'
+from fastapi import APIRouter
+
+router = APIRouter()
+
+def delete(key): return key
+
+@router.delete("/items")
+def drop_items(): return None
+
+def purge(): return delete(1)
+
+class Meter:
+    def reset(self): return 0
+
+def wrapper(): return 1
+
+def read_reset(): return wrapper.reset
+PY
+printf 'def main(): return 1\n' > "$BE/alpha.py"
+printf 'def main(): return 2\n' > "$BE/gamma.py"
+cat > "$BE/cli.py" <<'PY'
+def run_alpha():
+    from alpha import main
+    return main()
+
+def run_gamma():
+    from gamma import main
+    return main()
+PY
+if [ "$(register_repo "$BE")" = pycalls ] && wait_indexed pycalls; then
+    expect "$(calls_to pycalls delete)" = "purge>api.py:5" "@router.delete(...) is not a call to the file's own delete"
+    expect "$(calls_to pycalls persist)" = "save_all>store.py:5" "a call on the 'as' name of a with goes to what it yields"
+    expect "$(calls_to pycalls fetch)" = "fetch_all>store.py:9" "a call on what a Self method returns goes to its class"
+    expect "$(calls_to pycalls main)" = "run_alpha>alpha.py:1,run_gamma>gamma.py:1" "each function calls what it imports"
+    expect "$(curl -sf --max-time 60 "$BASE_URL/api/repos/pycalls/callers?entity=reset" |
+        jq '[.calls[]?, .references[]?] | length')" = 0 "an attribute of a function is not the method of a class"
+else
+    fail "the Python repository is indexed"
+fi
+
 # ── Test AW: one request rebuilds what an older knot built, in order (#100) ──
 echo -e "\n${CYAN}Test AW: the outdated repositories are clean-synced libraries first${NC}"
 expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/sync/outdated?repo=all")" = 403 \
@@ -858,6 +1005,7 @@ if start_side_server $((SERVER_PORT + 15)) "$FIXTURE_DIR" "$AW_WS" "$SUITE_DIR/s
         sleep 1
     done
     expect "$(curl -s "$BASE_URL/api/sync/outdated" | aw_states)" = "awlib:done awmid:done awapp:done" "every rebuild is done"
+    expect "$(curl -s "$BASE_URL/api/sync/outdated" | jq -c .possible_follow_ups)" = '[]' "and none needs another one"
     expect "$(sed -n "s/.*'\(aw[a-z]*\)' is rebuilt with knot.*/\1/p" "$SERVER_LOG" | paste -sd ' ')" = "awlib awmid awapp" \
         "in the order of their dependencies"
     expect "$(curl -sf "$BASE_URL/api/repos" | jq -r '[.repositories[].last_full_rebuild_knot_version] | unique | join(" ")')" \
@@ -877,6 +1025,36 @@ if start_side_server $((SERVER_PORT + 15)) "$FIXTURE_DIR" "$AW_WS" "$SUITE_DIR/s
     neo4j_query_value "MATCH (r:Repository {name: 'awlib'}) DETACH DELETE r RETURN count(*)" > /dev/null
     expect "$(curl -s -X POST "$AW_ASK&dry_run=true" | aw_states)" = "awlib:waiting awmid:waiting awapp:waiting" \
         "a library the graph does not know still goes first"
+
+    # ── Test BF: a dependency that appears during a run (#121) ──
+    echo -e "\n${CYAN}Test BF: a run names the consumer it rebuilt before a library newly linked to it${NC}"
+    aw_tree bfapp '' 'package bf.app; public class NewApp { public int appRun() { return 1; } }'
+    aw_tree bflib '' 'package bf.lib; public class NewLib { public static int libOld() { return 1; } }'
+    for BF_REPO in bfapp bflib; do
+        register_repo "$FIXTURE_DIR/$BF_REPO" > /dev/null
+        wait_indexed "$BF_REPO" || fail "$BF_REPO is indexed"
+        set_rebuild_version "$BF_REPO" 1.0.0 "$AW_WS"
+    done
+    aw_tree bfapp bflib 'package bf.app; import bf.lib.NewLib; public class NewApp { public int appRun() { return NewLib.libNew(2); } }'
+    aw_tree bflib '' 'package bf.lib; public class NewLib { public static int libNew(int n) { return n; } }'
+    BF_ASK="$BASE_URL/api/sync/outdated?repo=bfapp,bflib"
+    expect "$(curl -s -X POST "$BF_ASK&dry_run=true" | jq -c '[[.repositories[].id], .possible_follow_ups]')" \
+        = '[["bfapp","bflib"],null]' "nothing tells the plan of the dependency"
+    curl -s -o /dev/null -X POST "$BF_ASK"
+    for _ in $(seq 1 120); do
+        [ "$(curl -s "$BASE_URL/api/sync/outdated" | jq '.finished_at != null')" = true ] && break
+        sleep 1
+    done
+    BF_RUN=$(curl -s "$BASE_URL/api/sync/outdated")
+    expect "$(aw_states <<<"$BF_RUN")" = "bfapp:done bflib:done" "both are rebuilt, the consumer first"
+    expect "$(jq -c '[.possible_follow_ups, .possible_follow_ups_error]' <<<"$BF_RUN")" \
+        = '[[{"consumer":"bfapp","library":"bflib"}],null]' "the run names the consumer and its library"
+    expect "[$(aw_callers NewLib.libNew)]" = "[]" "the consumer's call is missing"
+    BEFORE=$(repo_field bfapp last_indexed)
+    sleep 1 # last_indexed has a 1 s granularity
+    clean_sync bfapp > /dev/null
+    wait_indexed bfapp "$BEFORE" || fail "the clean sync of the consumer completes"
+    expect "$(aw_callers NewLib.libNew)" = appRun@bfapp "a clean sync of the consumer brings it back"
 
     # ── Test AY: the file extensions of each repository in a dry run (#104) ──
     echo -e "\n${CYAN}Test AY: a dry run gives the file extensions of each repository${NC}"
@@ -918,11 +1096,14 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - A local mirror follows .knot* deletions, nested .gitignore files and type changes
   - Callers of a Java annotation list the methods it is written on
   - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics
+  - A renamed, inherited or commented dependency links a consumer to the right repository, or to none
   - A file restored by a later sync gets its unchanged callers back
   - A TypeScript call goes to the method of the value it is made on
   - A call or a type is not bound to a homonym of another language or object
   - A call to an inherited JavaScript method goes to that of the parent
   - Methods of a file with the same name keep their callers when they change places
+  - Python calls go to what a decorator, a with, a Self method or a local import names
   - One request clean-syncs the outdated repositories, libraries before their consumers
+  - A run names the consumers it rebuilt before a library newly linked to them
   - A dry run gives the file extensions of each repository
 VALIDATED

@@ -31,7 +31,8 @@
 #      a re-registration to another URL queued behind it: on restart, the tag
 #      is cloned afresh and checked out (#81), and the queued one indexes the
 #      new URL's content (#82). A sync of a checkout with the index.lock of a
-#      killed git removes it and completes (#83).
+#      killed git removes it and completes (#83), and does not index a file
+#      that git had written before it was killed (#114).
 #  AT, AU. A Kotlin file ending in an annotation without a last line break,
 #      and an application.yml that does not parse, hold up neither their
 #      repository nor the one queued behind it (knot 1.36.0, #99).
@@ -405,7 +406,10 @@ if start_side_server $((SERVER_PORT + 11)) "$FIXTURE_DIR" "$KC_WS" "$SUITE_DIR/s
         else
             fail "it is recovered as the Clone it was"
         fi
+        # A killed `git reset` leaves its lock, and files that no commit of
+        # the checkout has.
         touch "$KC_WS/requeued/.git/index.lock"
+        printf 'def left_behind_fn():\n    return 1\n' > "$KC_WS/requeued/left_behind.py"
         make_tree "$FIXTURE_DIR/two/requeued-src" locked_out_fn
         git -C "$FIXTURE_DIR/two/requeued-src" push -q "$FIXTURE_DIR/two/requeued.git" main
         if sync_and_wait requeued; then
@@ -413,6 +417,7 @@ if start_side_server $((SERVER_PORT + 11)) "$FIXTURE_DIR" "$KC_WS" "$SUITE_DIR/s
         else
             fail "a sync gets past the index.lock of a killed git"
         fi
+        expect "$(neo4j_entity_count requeued left_behind_fn)" = 0 "a file that git left behind is not indexed"
         if [ -e "$KC_WS/requeued/.git/index.lock" ]; then
             fail "the leftover index.lock is gone"
         else
