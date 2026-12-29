@@ -1,13 +1,16 @@
 //! The gauges `/metrics` exports for each repository. The Prometheus exporter
 //! has no way to drop a series, so a deleted repository kept its own for ever,
 //! with an "age of last index" that only grew (issue #95). They are kept here
-//! instead, and those of a repository no longer registered are dropped.
+//! instead, and those of a repository no longer registered, or registered
+//! anew under the same id (issue #115), are dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use knot::pipeline::progress::IndexingProgress;
+
+use crate::models::RepoEntry;
 
 const PERCENT_COMPLETE: &str = "knot_indexing_percent_complete";
 const STAGE_PERCENT: &str = "knot_indexing_stage_percent";
@@ -41,8 +44,14 @@ struct Series {
     stage: Option<String>,
 }
 
+struct Sample {
+    /// The [`RepoEntry::registration`] it was taken for.
+    registration: Option<u64>,
+    value: f64,
+}
+
 pub struct RepoGauges {
-    series: Mutex<BTreeMap<Series, f64>>,
+    series: Mutex<BTreeMap<Series, Sample>>,
 }
 
 /// Those of this process, as the `metrics` crate keeps the others.
@@ -58,13 +67,13 @@ impl RepoGauges {
         }
     }
 
-    pub fn set_progress(&self, repo_id: &str, stage: &str, snap: &IndexingProgress) {
+    pub fn set_progress(&self, repo: &RepoEntry, stage: &str, snap: &IndexingProgress) {
         let mut series = self.lock();
         for (name, value) in [
             (PERCENT_COMPLETE, snap.percent_complete as f64),
             (STAGE_PERCENT, snap.stage_percent as f64),
         ] {
-            series.insert(of(name, repo_id, Some(stage)), value);
+            series.insert(of(name, repo, Some(stage)), sample(repo, value));
         }
         for (name, value) in [
             (PARSED_FILES, snap.parsed_files as f64),
@@ -74,13 +83,13 @@ impl RepoGauges {
             (RELATIONSHIPS_CREATED, snap.relationships_created as f64),
             (TOTAL_RELATIONSHIPS, snap.total_relationships as f64),
         ] {
-            series.insert(of(name, repo_id, None), value);
+            series.insert(of(name, repo, None), sample(repo, value));
         }
     }
 
-    pub fn set_last_success(&self, repo_id: &str, unix_seconds: f64) {
+    pub fn set_last_success(&self, repo: &RepoEntry, unix_seconds: f64) {
         self.lock()
-            .insert(of(LAST_SUCCESS, repo_id, None), unix_seconds);
+            .insert(of(LAST_SUCCESS, repo, None), sample(repo, unix_seconds));
     }
 
     /// Drop the series of `repo_id`, deleted on this node: registered again
@@ -89,15 +98,24 @@ impl RepoGauges {
         self.lock().retain(|series, _| series.repo_id != repo_id);
     }
 
-    /// The series in the Prometheus text format, once those of the
-    /// repositories that are not `registered` are dropped: another node may
-    /// have deleted them, or a job have outlived the delete.
-    pub fn render(&self, registered: impl Fn(&str) -> bool) -> String {
+    /// The series in the Prometheus text format, once those that are not of
+    /// `repos`, the registered ones, are dropped: another node may have
+    /// deleted a repository, and registered it again since, or a job have
+    /// outlived the delete. A registration that is not recorded may be any.
+    pub fn render(&self, repos: &[RepoEntry]) -> String {
+        let registrations: HashMap<&str, Option<u64>> = repos
+            .iter()
+            .map(|repo| (repo.id.as_str(), repo.registration))
+            .collect();
         let mut all = self.lock();
-        all.retain(|series, _| registered(&series.repo_id));
+        all.retain(|series, sample| {
+            registrations
+                .get(series.repo_id.as_str())
+                .is_some_and(|current| current.is_none() || *current == sample.registration)
+        });
         let mut text = String::new();
         let mut last = "";
-        for (series, value) in all.iter() {
+        for (series, sample) in all.iter() {
             let Series {
                 name,
                 repo_id,
@@ -111,21 +129,28 @@ impl RepoGauges {
             if let Some(stage) = stage {
                 let _ = write!(text, ",stage=\"{}\"", escape(stage));
             }
-            let _ = writeln!(text, "}} {value}");
+            let _ = writeln!(text, "}} {}", sample.value);
         }
         text
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<Series, f64>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<Series, Sample>> {
         self.series.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-fn of(name: &'static str, repo_id: &str, stage: Option<&str>) -> Series {
+fn of(name: &'static str, repo: &RepoEntry, stage: Option<&str>) -> Series {
     Series {
         name,
-        repo_id: repo_id.to_string(),
+        repo_id: repo.id.clone(),
         stage: stage.map(str::to_string),
+    }
+}
+
+fn sample(repo: &RepoEntry, value: f64) -> Sample {
+    Sample {
+        registration: repo.registration,
+        value,
     }
 }
 
@@ -140,8 +165,17 @@ fn escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::RepoStatus;
 
-    fn gauges_of(repos: &[&str]) -> RepoGauges {
+    fn registered(id: &str, registration: Option<u64>) -> RepoEntry {
+        let dir = std::path::Path::new("/ws").join(id);
+        RepoEntry {
+            registration,
+            ..crate::handlers::tests_common::make_test_repo(id, &dir, RepoStatus::Indexed)
+        }
+    }
+
+    fn gauges_of(repos: &[RepoEntry]) -> RepoGauges {
         let gauges = RepoGauges::new();
         let snap = IndexingProgress {
             percent_complete: 95.0,
@@ -164,7 +198,8 @@ mod tests {
     /// once, before its series.
     #[test]
     fn test_render_exports_every_gauge() {
-        let text = gauges_of(&["app", "lib"]).render(|_| true);
+        let repos = ["app", "lib"].map(|id| registered(id, Some(1)));
+        let text = gauges_of(&repos).render(&repos);
         for line in [
             "knot_indexing_percent_complete{repo_id=\"app\",stage=\"parsing\"} 0",
             "knot_indexing_percent_complete{repo_id=\"app\",stage=\"resolving_references\"} 95",
@@ -188,14 +223,34 @@ mod tests {
     /// one registered again does not get its old gauges back.
     #[test]
     fn test_a_deleted_repository_leaves_no_series() {
-        let gauges = gauges_of(&["gone", "kept"]);
-        let text = gauges.render(|id| id != "gone");
+        let repos = ["gone", "kept"].map(|id| registered(id, None));
+        let gauges = gauges_of(&repos);
+        let text = gauges.render(&repos[1..]);
         assert!(!text.contains("gone"), "{text}");
         assert!(text.contains("repo_id=\"kept\""), "{text}");
-        assert!(!gauges.render(|_| true).contains("gone"));
+        assert!(!gauges.render(&repos).contains("gone"));
 
         gauges.forget("kept");
-        assert_eq!(gauges.render(|_| true), "");
+        assert_eq!(gauges.render(&repos), "");
+    }
+
+    /// Issue #115: a repository another node has deleted and registered again
+    /// exports nothing until a job of this node, which then does not bring
+    /// back the stages of the old registration. The registration of an entry
+    /// that an older node has rewritten is unknown, and drops nothing.
+    #[test]
+    fn test_a_new_registration_does_not_inherit_the_series() {
+        for old in [None, Some(1)] {
+            let gauges = gauges_of(&[registered("app", old)]);
+            let rewritten = [registered("app", None)];
+            assert_eq!(gauges.render(&rewritten).matches("app").count(), 11);
+
+            let new = registered("app", Some(2));
+            gauges.set_last_success(&new, 1_766_750_000.0);
+            let text = gauges.render(std::slice::from_ref(&new));
+            assert_eq!(text.matches("app").count(), 1, "{text}");
+            assert!(text.contains("} 1766750000"), "{text}");
+        }
     }
 
     #[test]

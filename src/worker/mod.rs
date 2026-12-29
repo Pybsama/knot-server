@@ -662,7 +662,7 @@ async fn run_pipeline_with_progress(
 ) -> anyhow::Result<u64> {
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let persister =
-        spawn_progress_persister(state, repo.id.clone(), Arc::clone(&tracker), cancel.clone());
+        spawn_progress_persister(state, repo.clone(), Arc::clone(&tracker), cancel.clone());
 
     tracing::info!("Worker: starting indexing pipeline for '{}'", repo.id);
     let pipeline_result = knot::pipeline::runner::run_indexing_pipeline_with_progress(
@@ -716,7 +716,7 @@ fn mark_indexed(
         .lock()
         .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?
         .complete_job(&repo.id, job)?;
-    crate::metrics::set_last_success(&repo.id);
+    crate::metrics::set_last_success(repo);
     match pending {
         Some(kind) => {
             tracing::info!(
@@ -990,7 +990,7 @@ async fn run_locked_job(
 
 fn spawn_progress_persister(
     state: &Arc<crate::models::AppState>,
-    repo_id: String,
+    repo: RepoEntry,
     tracker: Arc<ProgressTracker>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -1002,7 +1002,7 @@ fn spawn_progress_persister(
         while !cancel.load(Ordering::Relaxed) {
             let snap = tracker.snapshot();
             let stage = crate::progress_store::format_stage(snap.stage);
-            crate::repo_gauges::global().set_progress(&repo_id, &stage, &snap);
+            crate::repo_gauges::global().set_progress(&repo, &stage, &snap);
             let signature = format!(
                 "{:?}|{:.3}|{}|{}|{}|{}|{}|{}|{}",
                 snap.stage,
@@ -1017,14 +1017,14 @@ fn spawn_progress_persister(
             );
             if last_signature.as_deref() != Some(signature.as_str()) {
                 let persisted = crate::progress_store::PersistedProgress::from_tracker(
-                    &repo_id,
+                    &repo.id,
                     crate::models::RepoStatus::Indexing,
                     &snap,
                 );
                 if let Err(e) = crate::progress_store::write_snapshot(&workspace, &persisted) {
                     tracing::warn!(
                         "Worker: failed to persist progress snapshot for {}: {e:#}",
-                        repo_id
+                        repo.id
                     );
                 } else {
                     last_signature = Some(signature);
@@ -1036,7 +1036,7 @@ fn spawn_progress_persister(
         // tick would otherwise never show.
         let snap = tracker.snapshot();
         let stage = crate::progress_store::format_stage(snap.stage);
-        crate::repo_gauges::global().set_progress(&repo_id, &stage, &snap);
+        crate::repo_gauges::global().set_progress(&repo, &stage, &snap);
     }))
 }
 
@@ -1515,6 +1515,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         };
 
@@ -1549,13 +1550,16 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         let state = create_test_state(&workspace).await;
 
-        let repo_id = "progress-repo".to_string();
+        let repo = make_test_repo(
+            "progress-repo",
+            &workspace.join("progress-repo"),
+            RepoStatus::Indexing,
+        );
         let tracker = Arc::new(ProgressTracker::new());
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let handle =
-            spawn_progress_persister(&state, repo_id.clone(), tracker.clone(), cancel.clone())
-                .unwrap();
+            spawn_progress_persister(&state, repo, tracker.clone(), cancel.clone()).unwrap();
 
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 
@@ -1648,6 +1652,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         };
         state
@@ -1704,6 +1709,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         };
         state
@@ -1786,6 +1792,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         };
         state
@@ -1941,6 +1948,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         };
         state

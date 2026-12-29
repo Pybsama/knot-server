@@ -128,6 +128,11 @@ pub struct RepoEntry {
     /// then cannot tell vectors that are gone from those that never were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectors_seen_in: Option<VectorLocation>,
+    /// Tells this registration from an earlier one of the same id, deleted
+    /// since (issue #115). Unset when 0.28.2 or earlier made it, or has
+    /// rewritten the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<u64>,
     /// The last indexing run, whichever node it is of (issue #113): a node
     /// answers with the progress of its own only while it is this one. Unset
     /// before the first run, and once a job has failed.
@@ -746,6 +751,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         };
         assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
@@ -923,6 +929,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         };
         let json = serde_json::to_value(RepoView::from(&entry)).unwrap();

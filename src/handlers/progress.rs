@@ -393,6 +393,7 @@ mod tests {
                 source_revision: None,
                 keep_index: false,
                 vectors_seen_in: None,
+                registration: None,
                 last_run: None,
             };
             state

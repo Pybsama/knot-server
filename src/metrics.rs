@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -163,8 +162,7 @@ fn refresh_runtime_gauges(state: &AppState, repos: &[RepoEntry]) {
 pub async fn metrics_handler(state: Arc<AppState>, handle: PrometheusHandle) -> impl IntoResponse {
     let repos = state.registry.list();
     refresh_runtime_gauges(&state, &repos);
-    let registered: HashSet<&str> = repos.iter().map(|repo| repo.id.as_str()).collect();
-    let of_repos = crate::repo_gauges::global().render(|id| registered.contains(id));
+    let of_repos = crate::repo_gauges::global().render(&repos);
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
         handle.render() + &of_repos,
@@ -230,12 +228,12 @@ pub fn record_indexing_job(repo_id: &str, kind: JobKind, ok: bool, dur: Duration
     .record(dur.as_secs_f64());
 }
 
-pub fn set_last_success(repo_id: &str) {
+pub fn set_last_success(repo: &RepoEntry) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    crate::repo_gauges::global().set_last_success(repo_id, now);
+    crate::repo_gauges::global().set_last_success(repo, now);
 }
 
 pub fn set_build_info(embed_model: &str) {
@@ -418,6 +416,7 @@ mod tests {
                 source_revision: None,
                 keep_index: false,
                 vectors_seen_in: None,
+                registration: None,
                 last_run: None,
             };
             registry.add_or_replace(repo).unwrap();

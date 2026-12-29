@@ -483,7 +483,8 @@ impl Registry {
     /// and `last_run` for the same reason.
     /// It also keeps the status of a queued or running job, which would
     /// otherwise drop the new `Clone` as stale. It decides `keep_index`
-    /// ([`keeps_index`]); a new entry has no index to keep.
+    /// ([`keeps_index`]); a new entry has no index to keep. A new entry is a
+    /// `registration` of its own, which a replacement stays.
     pub fn register(&mut self, mut entry: RepoEntry) -> anyhow::Result<Registration> {
         self.mutate(|data| {
             let existing = data.repositories.iter().position(|r| r.id == entry.id);
@@ -497,6 +498,7 @@ impl Registry {
                     entry.clean_generation = old.clean_generation;
                     entry.last_full_rebuild_knot_version = old.last_full_rebuild_knot_version;
                     entry.vectors_seen_in = old.vectors_seen_in;
+                    entry.registration = old.registration;
                     entry.last_run = old.last_run;
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
@@ -505,6 +507,7 @@ impl Registry {
                     entry.pending_job = None;
                     entry.last_full_rebuild_knot_version = None;
                     entry.keep_index = false;
+                    entry.registration = Some(crate::time_utils::unix_micros());
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
             };
@@ -693,6 +696,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            registration: None,
             last_run: None,
         }
     }
@@ -1312,6 +1316,36 @@ mod tests {
         assert_eq!(entry.last_run, None);
         let json = serde_json::to_value(&entry).unwrap();
         assert!(json.get("last_run").is_none());
+    }
+
+    /// Issue #115: a repository deleted and registered again is another
+    /// registration; one replaced, or put back, is still the same. Earlier
+    /// versions record none.
+    #[test]
+    fn test_registration_changes_with_a_delete_only() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Indexed);
+        let entry = make_entry("r1", "git@github.com:org/r1.git", "/tmp/r1");
+        let register = |registry: &mut Registry| {
+            registry.register(entry.clone()).unwrap();
+            registry.get("r1").unwrap().registration
+        };
+        assert_eq!(register(&mut registry), None, "not known to be new");
+        registry.remove("r1").unwrap();
+        let first = register(&mut registry);
+        assert!(first.is_some());
+        assert_eq!(register(&mut registry), first);
+        let deleted = registry.remove("r1").unwrap();
+        registry.restore(deleted, "why".into()).unwrap();
+        assert_eq!(register(&mut registry), first);
+        registry.remove("r1").unwrap();
+        let second = register(&mut registry);
+        assert!(second.is_some() && second != first, "{second:?} {first:?}");
+
+        let legacy = r#"{"id":"r1","url":"u","auth_type":"ssh","local_path":"/tmp/r1"}"#;
+        let entry: RepoEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.registration, None);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("registration").is_none());
     }
 
     /// Issue #89: a successful job records where its vectors are, or that
