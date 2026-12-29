@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
-## [Unreleased]
+## [0.28.3] - 2026-12-29
 
 ### Added
 - **A run of `POST /api/sync/outdated` names the consumers it rebuilt before a library newly linked to them** ([#121](https://github.com/raultov/knot-server/issues/121)). A dependency that first appears during the run, because a manifest gained it or a new knot version finds it, is not in its order, and the consumer may miss calls into the library. Once the run has ended, `possible_follow_ups` lists these pairs (`{"consumer": "app", "library": "lib"}`): a clean sync of each consumer is enough. `possible_follow_ups_error` says why when Neo4j does not tell them.
