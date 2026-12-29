@@ -222,14 +222,33 @@ pub async fn run_git_pull(repo: &RepoEntry) -> anyhow::Result<()> {
     let tracked = fetch_tracked_ref(repo).await?;
 
     remove_leftover_index_lock(local_path).await?;
-    // Silent however long it takes, so its silence says nothing.
-    let mut reset = tokio::process::Command::new("git");
-    reset
-        .args(["reset", "--hard", &tracked.local_ref])
-        .current_dir(local_path);
-    state_dir::protect_from(local_path, git_process::run(&mut reset, "git reset", None)).await?;
+    state_dir::protect_from(local_path, check_out(repo, &tracked)).await?;
 
     tracing::info!("Pull of {} completed", repo.id);
+    Ok(())
+}
+
+/// Leave in `repo`'s checkout the files of the commit `tracked` is at, and no
+/// other. A reset cut short leaves files that git does not know yet, and no
+/// later one removes those that have left the branch since: they stayed in the
+/// index (issue #114).
+async fn check_out(repo: &RepoEntry, tracked: &TrackedRef) -> anyhow::Result<()> {
+    let git = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.args(args).current_dir(&repo.local_path);
+        cmd
+    };
+    // Silent however long they take, so their silence says nothing.
+    let mut reset = git(&["reset", "--hard", &tracked.local_ref]);
+    git_process::run(&mut reset, "git reset", None).await?;
+    let mut clean = git(&["clean", "-ffdxq"]);
+    if let Err(e) = git_process::run(&mut clean, "git clean", None).await {
+        // As the reset does with a file of the last commit it cannot remove.
+        tracing::warn!(
+            "The checkout of '{}' keeps files that are not in its commit: {e:#}",
+            repo.id
+        );
+    }
     Ok(())
 }
 
@@ -638,6 +657,54 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Issue #114: whatever git does not know in the checkout goes with a
+    /// pull, but for the state a job saved. What cannot be removed does not
+    /// fail it.
+    #[tokio::test]
+    async fn test_git_pull_leaves_only_the_files_of_the_commit() {
+        let dir = TempDir::new().unwrap();
+        let bare_url = create_test_bare_repo(dir.path());
+        let work = dir.path().join("tmp-clone");
+        fs::write(work.join(".gitignore"), "*.log\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "ignore the logs"]);
+        git(&work, &["push", "-q", "origin", "main"]);
+        let clone = dir.path().join("cloned");
+        let repo = create_test_repo_entry("r", bare_url, &clone);
+        run_git_clone(&repo).await.unwrap();
+
+        let state = clone.join(".knot").join("index_state.json");
+        let ghosts = ["ghost.py", "ghost.log", "gone/below/ghost.py"].map(|name| clone.join(name));
+        for file in ghosts.iter().chain([&state]) {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "left").unwrap();
+        }
+        git(&clone, &["init", "-q", "a-repository"]);
+        run_git_pull(&repo).await.unwrap();
+        let mut left: Vec<_> = fs::read_dir(&clone)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".git", ".gitignore", ".knot", "README.md"]);
+        assert_eq!(fs::read_to_string(&state).unwrap(), "left");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let locked = clone.join("locked");
+            fs::create_dir(&locked).unwrap();
+            fs::write(locked.join("ghost.py"), "left").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+            run_git_pull(&repo).await.unwrap();
+            if locked.exists() {
+                fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            run_git_pull(&repo).await.unwrap();
+            assert!(!locked.exists());
+        }
     }
 
     /// Issue #25: a clone of a tag pulls without error, and follows the tag
