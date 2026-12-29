@@ -36,6 +36,21 @@ LEGACY_FILES=(
   preflight.md search.md callers.md explore.md deps.md graph.md repos.md
   workflows.md index.md
 )
+# One of these is among the first three lines of every file the previous
+# installer wrote, in all its versions: the heading of a skill, or the
+# description of the /index command.
+LEGACY_LINES='# Knot-Server Preflight: Mandatory Step-0 Check
+# Knot-Server Search: Semantic Code Discovery
+# Knot-Server Callers: Reverse Dependency Lookup
+# Knot-Server Explore: File Anatomy Discovery
+# Knot-Server Deps: Repository Dependency Graph
+# Knot-Server Graph: Entity Relationship Subgraphs
+# Knot-Server Graph: Entity and Repository Relationship Subgraphs
+# Knot-Server Repos: Repository Lifecycle Management
+# Knot-Server Workflows: Patterns and Best Practices
+description: Register and index the current repository in knot-server
+description: Register or re-index the current repository in knot-server
+description = "Register or re-index the current repository in knot-server"'
 REPO_RAW="${KNOT_SERVER_RAW_URL:-https://raw.githubusercontent.com/raultov/knot-server}"
 
 usage() {
@@ -103,8 +118,22 @@ act() {
   fi
 }
 
-# Whether a file or directory was written by a knot-server installer.
-ours() { grep -rqs "knot-server" "$1"; }
+# Whether the SKILL.md of a skill with one of our names is ours.
+ours() { grep -qs "knot-server" "$1"; }
+
+# Whether the previous installer wrote a file. A mention of knot-server is no
+# proof of that: a note or a command of the user's own can have one.
+is_legacy() { [ -f "$1" ] && head -n 3 "$1" 2>/dev/null | grep -qxF "$LEGACY_LINES"; }
+
+# Whether the previous installer wrote every file of a directory.
+is_legacy_dir() {
+  local file found=1
+  while IFS= read -r file; do
+    is_legacy "$file" || return 1
+    found=0
+  done < <(find "$1" ! -type d)
+  return "$found"
+}
 
 # Absolute, symlink-free form of a directory (it may not exist yet).
 canon() {
@@ -132,7 +161,7 @@ has_skill_dir() {
 has_legacy_flat_files() {
   local dir="$1" name
   for name in "${LEGACY_FILES[@]}"; do
-    [ -f "$dir/$name" ] && ours "$dir/$name" && return 0
+    is_legacy "$dir/$name" && return 0
   done
   return 1
 }
@@ -294,7 +323,18 @@ if still:
 PY
 }
 
-backup_of() { printf '%s.bak-%s' "$1" "$(date +%Y%m%d%H%M%S)"; }
+# Copy a file next to it and print the name of the copy, which no other has: a
+# run can edit the same file twice within a second.
+back_up() {
+  local name copy n=1
+  name="$1.bak-$(date +%Y%m%d%H%M%S)"
+  copy="$name"
+  while [ -e "$copy" ]; do
+    n=$((n + 1))
+    copy="$name-$n"
+  done
+  cp "$1" "$copy" && printf '%s' "$copy"
+}
 
 # Whether an opencode.json registers skills from the previous installer.
 opencode_has_legacy_entries() {
@@ -320,8 +360,7 @@ clean_opencode_json() {
     say "  (dry-run) remove from $file: $keys"
     return 0
   fi
-  backup="$(backup_of "$file")"
-  cp "$file" "$backup"
+  backup="$(back_up "$file")"
   opencode_py clean-entries "$file" >/dev/null
   say "  - removed from $file: $keys (backup: $backup)"
 }
@@ -383,8 +422,7 @@ fix_opencode_permissions() {
     say "  kept; to change it later, re-run with --permissions allow (or remove)"
     return 0
   fi
-  backup="$(backup_of "$file")"
-  cp "$file" "$backup"
+  backup="$(back_up "$file")"
   result="$(opencode_py "$choice" "$file")"
   say "  updated $file ($choice, backup: $backup)"
   [ -n "$result" ] && say "  ! $result"
@@ -424,13 +462,11 @@ detect_installations() {
   # opencode.json and the /index command; its Gemini option only the command.
   opencode_has_legacy_entries "$HOME/.config/opencode/opencode.json" \
     && add_target "$HOME/.config/opencode/skills"
-  { [ -f "$HOME/.config/opencode/commands/index.md" ] && ours "$HOME/.config/opencode/commands/index.md"; } \
+  is_legacy "$HOME/.config/opencode/commands/index.md" \
     && add_target "$HOME/.config/opencode/skills"
-  { opencode_has_legacy_entries "./opencode.json" \
-    || { [ -f "./.opencode/commands/index.md" ] && ours "./.opencode/commands/index.md"; }; } \
+  { opencode_has_legacy_entries "./opencode.json" || is_legacy "./.opencode/commands/index.md"; } \
     && add_target "./.opencode/skills"
-  { [ -f "$HOME/.gemini/commands/index.toml" ] && ours "$HOME/.gemini/commands/index.toml"; } \
-    && add_target "$HOME/.agents/skills"
+  is_legacy "$HOME/.gemini/commands/index.toml" && add_target "$HOME/.agents/skills"
   return 0
 }
 
@@ -444,17 +480,17 @@ remove_legacy() {
   done
   for name in "${LEGACY_FILES[@]}"; do
     path="$HOME/.agents/skills/$name"
-    [ -f "$path" ] && ours "$path" && remove_path "$path"
+    is_legacy "$path" && remove_path "$path"
   done
   for path in "${LEGACY_COMMANDS[@]}"; do
-    [ -f "$path" ] && ours "$path" && remove_path "$path"
+    is_legacy "$path" && remove_path "$path"
   done
   for path in "${OPENCODE_JSONS[@]}"; do
     clean_opencode_json "$path"
   done
   path="./.knot-server-agent-skills"
   if [ -d "$path" ]; then
-    if ours "$path" && [ -z "$(find "$path" -type f ! -name '*.md' ! -name '*.toml' 2>/dev/null)" ]; then
+    if is_legacy_dir "$path"; then
       remove_path "$path"
     else
       say "  ! $path holds other files: review and delete it by hand"

@@ -792,7 +792,7 @@ cargo dupes check                           # Code duplication check
 
 #### E2E suites
 
-`./tests/run_all_e2e.sh` (or `make e2e`) runs the thirteen suites in `tests/`. By
+`./tests/run_all_e2e.sh` (or `make e2e`) runs the fourteen suites in `tests/`. By
 default it builds `target/debug/knot-server`, starts Neo4j, Qdrant and Jaeger
 with `tests/docker-compose.e2e.yml` and removes them at the end. Each
 suite also runs alone (`./tests/run_e2e.sh`, …). Graph checks query Neo4j over

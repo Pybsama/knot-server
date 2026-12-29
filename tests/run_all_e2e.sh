@@ -65,6 +65,7 @@ SUITES=(
     "run_embed_guard_e2e.sh"
     "run_tracing_e2e.sh"
     "run_metrics_e2e.sh"
+    "run_install_skills_e2e.sh"
 )
 
 MANAGE_DB=1
