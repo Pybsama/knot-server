@@ -133,9 +133,10 @@ pub async fn progress_handler(
     (StatusCode::OK, Json(response)).into_response()
 }
 
-/// The progress of `repo`: the live tracker, else the persisted snapshot,
-/// else idle. A repository in `error` reports its `last_error` when the
-/// progress itself carries no error (the failed job's snapshot is removed).
+/// The progress of `repo`: the tracker of this node's own run, if it is the
+/// last one, else the persisted snapshot, else idle. A repository in `error`
+/// reports its `last_error` when the progress itself carries no error (the
+/// failed job's snapshot is removed).
 fn repo_progress(state: &AppState, repo: &crate::models::RepoEntry) -> ProgressResponse {
     let mut response = raw_repo_progress(state, repo);
     if response.error.is_none() && repo.status == RepoStatus::Error {
@@ -148,9 +149,15 @@ fn raw_repo_progress(state: &AppState, repo: &crate::models::RepoEntry) -> Progr
     let id = repo.id.clone();
     let status = repo.status.clone();
 
+    // This node's own run is of the past (issue #113) once another node has
+    // run the repository, once it is registered anew under the same id, and
+    // once a job fetches the source for the next run.
+    let is_fetching = matches!(status, RepoStatus::Cloning | RepoStatus::Pulling);
     let snapshot = {
         let map = state.progress_trackers.lock().unwrap();
-        map.get(&id).map(|tracker| tracker.snapshot())
+        map.get(&id)
+            .filter(|run| repo.last_run == Some(run.id) && !is_fetching)
+            .map(|run| run.tracker.snapshot())
     };
 
     if snapshot.is_some() {
@@ -386,6 +393,7 @@ mod tests {
                 source_revision: None,
                 keep_index: false,
                 vectors_seen_in: None,
+                last_run: None,
             };
             state
                 .registry
@@ -474,6 +482,58 @@ mod tests {
             assert_eq!(json["total_entities"], 1573);
             assert_eq!(json["relationships_created"], 1000);
             assert_eq!(json["total_relationships"], 2000);
+        }
+
+        /// Issue #113: this node's own run is the progress only while it is
+        /// the last one of the repository, on any node, and of the one
+        /// registered now. The snapshot on disk is another node's.
+        #[tokio::test]
+        async fn test_an_own_run_is_the_progress_until_a_later_one() {
+            let dir = TempDir::new().unwrap();
+            let state = create_progress_test_state(&dir).await;
+            let repo = crate::handlers::tests_common::make_test_repo(
+                "shared",
+                &dir.path().join("shared"),
+                RepoStatus::Indexed,
+            );
+            let own = crate::models::TrackedRun::start();
+            let own_id = own.id;
+            {
+                let mut registry = state.registry.lock().unwrap();
+                registry.register(repo.clone()).unwrap();
+                registry.start_run("shared", own_id).unwrap();
+            }
+            state
+                .progress_trackers
+                .lock()
+                .unwrap()
+                .insert("shared".into(), own);
+            let peers = crate::progress_store::PersistedProgress::from_tracker(
+                "shared",
+                RepoStatus::Indexing,
+                &IndexingProgress {
+                    stage: IndexingStage::Ingesting,
+                    ..Default::default()
+                },
+            );
+            crate::progress_store::write_snapshot(dir.path(), &peers).unwrap();
+            let stage = || repo_progress(&state, &state.registry.get("shared").unwrap()).stage;
+            assert_eq!(stage(), "idle", "its tracker, which has not started");
+
+            let mut registry = state.registry.lock().unwrap();
+            registry.start_run("shared", own_id + 1).unwrap();
+            assert_eq!(stage(), "ingesting", "another node runs it");
+            registry.start_run("shared", own_id).unwrap();
+            assert_eq!(stage(), "idle");
+            registry
+                .update_status("shared", RepoStatus::Pulling)
+                .unwrap();
+            assert_eq!(stage(), "ingesting", "the next job fetches the source");
+            registry.start_run("shared", own_id).unwrap();
+            assert_eq!(stage(), "idle");
+            registry.remove("shared").unwrap();
+            registry.register(repo).unwrap();
+            assert_eq!(stage(), "ingesting", "registered again");
         }
 
         /// Issue #45: a job running on a node with 0.16.1 or earlier reports

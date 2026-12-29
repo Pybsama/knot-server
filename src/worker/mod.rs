@@ -4,6 +4,7 @@ mod state;
 pub(crate) use plan::{GitAction, decide_job_plan, should_wipe_on_failure};
 pub(crate) use state::{StateSource, indexed_extensions, load_index_state_with_recovery};
 
+use knot::pipeline::progress::ProgressTracker;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::Instrument;
@@ -11,7 +12,7 @@ use tracing::Instrument;
 use crate::cleanup::CleanupScope;
 use crate::jobs::JobSender;
 use crate::locking::{FileLock, acquire_file_lock_with_retry, repo_lock_path};
-use crate::models::{IndexJob, RepoEntry};
+use crate::models::{IndexJob, RepoEntry, TrackedRun};
 use crate::registry::{CompletedJob, VectorsSeen};
 
 /// Look up a repo entry from the registry, logging and returning `None` on any failure.
@@ -543,24 +544,32 @@ fn revision_or_log(repo: &RepoEntry, revision: anyhow::Result<String>) -> Option
         .ok()
 }
 
-fn mark_indexing(state: &Arc<crate::models::AppState>, repo: &RepoEntry) -> anyhow::Result<()> {
-    let mut registry = state
+/// Record that the indexing run of `repo` starts, in the registry for every
+/// node and among this node's own (issue #113), and return its tracker.
+fn mark_indexing(
+    state: &Arc<crate::models::AppState>,
+    repo: &RepoEntry,
+) -> anyhow::Result<Arc<ProgressTracker>> {
+    let run = TrackedRun::start();
+    let tracker = Arc::clone(&run.tracker);
+    let claimed = state
         .registry
         .lock()
-        .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?;
-    let claimed = [
-        crate::models::RepoStatus::Cloning,
-        crate::models::RepoStatus::Pulling,
-    ];
-    if !registry.transition_status(&repo.id, &claimed, crate::models::RepoStatus::Indexing)? {
+        .map_err(|e| anyhow::anyhow!("Registry lock poisoned: {}", e))?
+        .start_run(&repo.id, run.id)?;
+    if !claimed {
         tracing::warn!(
-            "Worker: '{}' left {:?} before indexing started; indexing anyway",
-            repo.id,
-            claimed
+            "Worker: '{}' left its claimed status before indexing started; indexing anyway",
+            repo.id
         );
     }
+    state
+        .progress_trackers
+        .lock()
+        .map_err(|e| anyhow::anyhow!("Progress tracker lock poisoned: {}", e))?
+        .insert(repo.id.clone(), run);
     tracing::info!("Worker: status=indexing for '{}'", repo.id);
-    Ok(())
+    Ok(tracker)
 }
 
 fn build_knot_config(
@@ -647,17 +656,10 @@ fn log_state_source(source: &StateSource, repo_id: &str) {
 async fn run_pipeline_with_progress(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
+    tracker: Arc<ProgressTracker>,
     knot_cfg: &knot::config::Config,
     index_state: &mut knot::pipeline::state::IndexState,
 ) -> anyhow::Result<u64> {
-    let tracker = {
-        let mut map = state
-            .progress_trackers
-            .lock()
-            .map_err(|e| anyhow::anyhow!("Progress tracker lock poisoned: {}", e))?;
-        Arc::clone(map.entry(repo.id.clone()).or_default())
-    };
-
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let persister =
         spawn_progress_persister(state, repo.id.clone(), Arc::clone(&tracker), cancel.clone());
@@ -948,7 +950,7 @@ async fn run_locked_job(
     let source_revision = source_revision?;
 
     // 4. Mark Indexing
-    mark_indexing(state, repo)?;
+    let tracker = mark_indexing(state, repo)?;
 
     // 5. Build config and load IndexState
     let mut knot_cfg = build_knot_config(repo, state);
@@ -972,7 +974,8 @@ async fn run_locked_job(
     };
 
     // 6. Run the indexing pipeline, and see whether it left vectors
-    let entities = run_pipeline_with_progress(state, repo, &knot_cfg, &mut index_state).await?;
+    let entities =
+        run_pipeline_with_progress(state, repo, tracker, &knot_cfg, &mut index_state).await?;
     let files = index_state.file_hashes.len();
     let vectors = crate::vector_check::vectors_after_job(state, &repo.id, files, entities).await;
 
@@ -988,7 +991,7 @@ async fn run_locked_job(
 fn spawn_progress_persister(
     state: &Arc<crate::models::AppState>,
     repo_id: String,
-    tracker: Arc<knot::pipeline::progress::ProgressTracker>,
+    tracker: Arc<ProgressTracker>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use std::sync::atomic::Ordering;
@@ -1512,6 +1515,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
 
         state
@@ -1531,10 +1535,11 @@ mod tests {
         .await;
 
         let map = state.progress_trackers.lock().unwrap();
-        assert!(
-            map.contains_key("test-repo"),
-            "tracker was not added to state.progress_trackers"
-        );
+        let run = map
+            .get("test-repo")
+            .expect("tracker was not added to state.progress_trackers");
+        let last_run = state.registry.get("test-repo").unwrap().last_run;
+        assert_eq!(last_run, Some(run.id), "every node knows of it (#113)");
     }
 
     #[tokio::test]
@@ -1545,7 +1550,7 @@ mod tests {
         let state = create_test_state(&workspace).await;
 
         let repo_id = "progress-repo".to_string();
-        let tracker = Arc::new(knot::pipeline::progress::ProgressTracker::new());
+        let tracker = Arc::new(ProgressTracker::new());
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let handle =
@@ -1643,6 +1648,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         state
             .registry
@@ -1698,6 +1704,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         state
             .registry
@@ -1779,6 +1786,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         state
             .registry
@@ -1806,10 +1814,11 @@ mod tests {
             updated_at: crate::time_utils::chrono_now(),
         };
         crate::progress_store::write_snapshot(&workspace, &persisted).unwrap();
-        state.progress_trackers.lock().unwrap().insert(
-            "gamma".into(),
-            Arc::new(knot::pipeline::progress::ProgressTracker::new()),
-        );
+        state
+            .progress_trackers
+            .lock()
+            .unwrap()
+            .insert("gamma".into(), TrackedRun::start());
 
         handle_job_failure(&state, &repo, "test failure".into()).await;
 
@@ -1932,6 +1941,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         state
             .registry
@@ -2482,7 +2492,9 @@ mod tests {
         let error = process_repository(&repo, &state, &pull("cleanok"))
             .await
             .expect_err("a failed delete fails the job");
-        let progress = state.progress_trackers.lock().unwrap()["cleanok"].snapshot();
+        let progress = state.progress_trackers.lock().unwrap()["cleanok"]
+            .tracker
+            .snapshot();
         assert_eq!(progress.total_files, 0, "nothing was to be parsed yet");
         assert!(local.join("new.py").exists(), "the checkout was fetched");
         assert!(

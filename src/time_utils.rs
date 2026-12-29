@@ -8,6 +8,15 @@ pub fn chrono_now() -> String {
     format_iso8601(now.as_secs())
 }
 
+/// Microseconds since the UNIX epoch. JSON readers that keep numbers as
+/// doubles hold them exactly, unlike nanoseconds.
+pub fn unix_micros() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(now.as_micros()).unwrap_or(u64::MAX)
+}
+
 /// Formats seconds since the UNIX epoch as an ISO 8601 string.
 pub fn format_iso8601(secs_since_epoch: u64) -> String {
     let days = secs_since_epoch / 86400;

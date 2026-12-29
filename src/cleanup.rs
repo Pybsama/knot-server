@@ -124,7 +124,6 @@ fn remove_local_dir(state: &AppState, repo_id: &str, url: Option<&str>) -> bool 
 mod tests {
     use super::*;
     use crate::models::RepoStatus;
-    use knot::pipeline::progress::ProgressTracker;
     use tempfile::TempDir;
 
     async fn create_test_state(workspace: &Path) -> Arc<AppState> {
@@ -169,7 +168,7 @@ mod tests {
             .progress_trackers
             .lock()
             .unwrap()
-            .insert(repo_id.into(), Arc::new(ProgressTracker::new()));
+            .insert(repo_id.into(), crate::models::TrackedRun::start());
 
         let snapshot = crate::progress_store::snapshot_path(&workspace, repo_id);
         assert!(Path::new(&repo_path).exists());

@@ -128,6 +128,11 @@ pub struct RepoEntry {
     /// then cannot tell vectors that are gone from those that never were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vectors_seen_in: Option<VectorLocation>,
+    /// The last indexing run, whichever node it is of (issue #113): a node
+    /// answers with the progress of its own only while it is this one. Unset
+    /// before the first run, and once a job has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<u64>,
 }
 
 /// A Qdrant collection, and the embedding model of the vectors in it.
@@ -498,6 +503,24 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// An indexing run of this node.
+pub struct TrackedRun {
+    /// The repository's [`RepoEntry::last_run`], until a later run.
+    pub id: u64,
+    pub tracker: Arc<ProgressTracker>,
+}
+
+impl TrackedRun {
+    /// A run that starts now. Its id is the time: the registry records one
+    /// run at a time, so no other of the repository has the same.
+    pub fn start() -> Self {
+        Self {
+            id: crate::time_utils::unix_micros(),
+            tracker: Arc::default(),
+        }
+    }
+}
+
 pub struct AppState {
     pub vector_db: Arc<VectorDb>,
     pub graph_db: Arc<GraphDb>,
@@ -525,7 +548,8 @@ pub struct AppState {
     /// normalised (`KNOT_SERVER_MCP_ALLOWED_ORIGINS`).
     pub mcp_allowed_origins: Vec<String>,
     pub start_time: std::time::Instant,
-    pub progress_trackers: Arc<Mutex<HashMap<String, Arc<ProgressTracker>>>>,
+    /// This node's last run of each repository, by repository id.
+    pub progress_trackers: Arc<Mutex<HashMap<String, TrackedRun>>>,
     /// The last run of clean syncs this node accepted (issue #100).
     pub last_rebuild_run: crate::rebuild::LastRun,
 }
@@ -722,6 +746,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         assert_eq!(validate_repo_dir("/ws", &entry("app", "/ws/app")), Ok(()));
         assert_eq!(validate_repo_dir("/ws/", &entry("app", "/ws/app")), Ok(()));
@@ -898,6 +923,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         let json = serde_json::to_value(RepoView::from(&entry)).unwrap();
         assert!(json.get("webhook_secret").is_none());

@@ -104,6 +104,7 @@ pub async fn register_repo_handler(
         source_revision: None,
         keep_index: false,
         vectors_seen_in: None,
+        last_run: None,
     };
 
     let registration = match registry.register(entry) {
@@ -400,7 +401,6 @@ mod tests {
     };
     use crate::models::AuthType;
     use crate::registry::CompletedJob;
-    use knot::pipeline::progress::ProgressTracker;
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -448,6 +448,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         state
             .registry
@@ -499,6 +500,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         }
     }
 
@@ -1021,6 +1023,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         state
             .registry
@@ -1033,7 +1036,7 @@ mod tests {
             .progress_trackers
             .lock()
             .unwrap()
-            .insert("delete-test".into(), Arc::new(ProgressTracker::new()));
+            .insert("delete-test".into(), crate::models::TrackedRun::start());
 
         let response = delete_with_clean_stores(&state, "delete-test").await;
 
@@ -1071,6 +1074,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         };
         state
             .registry

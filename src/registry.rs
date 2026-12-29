@@ -330,6 +330,7 @@ impl Registry {
                 source_revision: None,
                 keep_index: false,
                 vectors_seen_in: None,
+                last_run: None,
                 ..entry
             });
             Ok(true)
@@ -478,8 +479,8 @@ impl Registry {
     /// `Clone` job (see [`Registry::request_job`]). A replacement keeps
     /// `last_indexed`: the index survives until the worker wipes it, and a job
     /// that fails before the wipe must not treat the repository as never
-    /// indexed. It keeps `last_full_rebuild_knot_version` and
-    /// `vectors_seen_in` for the same reason.
+    /// indexed. It keeps `last_full_rebuild_knot_version`, `vectors_seen_in`
+    /// and `last_run` for the same reason.
     /// It also keeps the status of a queued or running job, which would
     /// otherwise drop the new `Clone` as stale. It decides `keep_index`
     /// ([`keeps_index`]); a new entry has no index to keep.
@@ -496,6 +497,7 @@ impl Registry {
                     entry.clean_generation = old.clean_generation;
                     entry.last_full_rebuild_knot_version = old.last_full_rebuild_knot_version;
                     entry.vectors_seen_in = old.vectors_seen_in;
+                    entry.last_run = old.last_run;
                     request_on_entry(&mut entry, JobKind::Clone)
                 }
                 None => {
@@ -533,6 +535,20 @@ impl Registry {
                 JobKind::Pull => RepoStatus::Pulling,
             };
             Some(effective)
+        })
+    }
+
+    /// Record that the indexing run `run` of `id` starts: it is the last one,
+    /// on any node, and `Cloning` or `Pulling` becomes `Indexing`. Returns
+    /// whether the status was one of these.
+    pub fn start_run(&mut self, id: &str, run: u64) -> anyhow::Result<bool> {
+        self.mutate_entry(id, |entry| {
+            entry.last_run = Some(run);
+            let claimed = matches!(entry.status, RepoStatus::Cloning | RepoStatus::Pulling);
+            if claimed {
+                entry.status = RepoStatus::Indexing;
+            }
+            claimed
         })
     }
 
@@ -609,11 +625,13 @@ impl Registry {
     }
 
     /// Record a failed job: the repository becomes `Error` with `error` as
-    /// its `last_error`.
+    /// its `last_error`. No node reports the progress of an earlier run then,
+    /// as the one the job failed on does not.
     pub fn fail_job(&mut self, id: &str, error: String) -> anyhow::Result<()> {
         self.mutate_entry(id, |entry| {
             entry.status = RepoStatus::Error;
             entry.last_error = Some(error);
+            entry.last_run = None;
         })
     }
 
@@ -675,6 +693,7 @@ mod tests {
             source_revision: None,
             keep_index: false,
             vectors_seen_in: None,
+            last_run: None,
         }
     }
 
@@ -1258,6 +1277,41 @@ mod tests {
                 .get("source_revision")
                 .is_none()
         );
+    }
+
+    /// Issue #113: the last run is that of the job that started indexing
+    /// last. A re-registration keeps it, and a failure, a delete undone and
+    /// an entry written by an older version have none.
+    #[test]
+    fn test_last_run_is_the_last_to_start_indexing() {
+        let (_dir, mut registry) = registry_with(RepoStatus::Queued);
+        let last_run = |registry: &mut Registry| registry.get("r1").unwrap().last_run;
+        registry.claim_job("r1", JobKind::Pull).unwrap();
+        assert_eq!(last_run(&mut registry), None, "nothing indexed yet");
+        assert!(registry.start_run("r1", 7).unwrap());
+        assert_eq!(registry.get("r1").unwrap().status, RepoStatus::Indexing);
+        assert!(!registry.start_run("r1", 8).unwrap(), "already indexing");
+        registry
+            .complete_job("r1", CompletedJob::default())
+            .unwrap();
+        let entry = make_entry("r1", "git@github.com:org/new.git", "/tmp/r1");
+        registry.register(entry).unwrap();
+        assert_eq!(last_run(&mut registry), Some(8));
+
+        let mut deleted = registry.remove("r1").unwrap();
+        deleted.status = RepoStatus::Indexed;
+        registry.restore(deleted, "why".into()).unwrap();
+        assert_eq!(last_run(&mut registry), None, "part of its index is gone");
+        registry.start_run("r1", 9).unwrap();
+        registry.fail_job("r1", "failed".into()).unwrap();
+        assert_eq!(last_run(&mut registry), None);
+        assert!(registry.start_run("ghost", 10).is_err());
+
+        let legacy = r#"{"id":"r1","url":"u","auth_type":"ssh","local_path":"/tmp/r1"}"#;
+        let entry: RepoEntry = serde_json::from_str(legacy).unwrap();
+        assert_eq!(entry.last_run, None);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("last_run").is_none());
     }
 
     /// Issue #89: a successful job records where its vectors are, or that
