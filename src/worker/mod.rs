@@ -1856,8 +1856,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_failed_registration_can_be_recovered_by_reregistering() {
+        use crate::handlers::extract::JsonBody;
         use crate::models::RegisterRepoRequest;
-        use axum::Json;
         use axum::extract::State;
         use axum::http::StatusCode;
 
@@ -1880,7 +1880,7 @@ mod tests {
 
         let resp = crate::handlers::repo::register_repo_handler(
             State(state.clone()),
-            Json(mk_req(broken_url)),
+            JsonBody(mk_req(broken_url)),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
@@ -1902,7 +1902,7 @@ mod tests {
 
         let resp2 = crate::handlers::repo::register_repo_handler(
             State(state.clone()),
-            Json(mk_req(&bare_url)),
+            JsonBody(mk_req(&bare_url)),
         )
         .await;
         assert_eq!(resp2.status(), StatusCode::ACCEPTED);
@@ -2007,8 +2007,8 @@ mod tests {
     /// fails the job before the wipe, and the failure keeps the index.
     #[tokio::test]
     async fn test_reregister_with_unreachable_remote_keeps_index_and_dir() {
+        use crate::handlers::extract::JsonBody;
         use crate::models::RegisterRepoRequest;
-        use axum::Json;
         use axum::extract::State;
         use axum::http::StatusCode;
 
@@ -2022,7 +2022,7 @@ mod tests {
 
         let resp = crate::handlers::repo::register_repo_handler(
             State(state.clone()),
-            Json(RegisterRepoRequest {
+            JsonBody(RegisterRepoRequest {
                 url: url.into(),
                 auth_type: Some(AuthType::Https),
                 branch: "main".into(),
@@ -2240,10 +2240,11 @@ mod tests {
     }
 
     async fn post_sync(state: &Arc<crate::models::AppState>, id: &str, clean: bool) {
-        use axum::extract::{Path as AxumPath, Query, State};
+        use crate::handlers::extract::{Path as UrlPath, Query};
+        use axum::extract::State;
         let resp = crate::handlers::sync_repo_handler(
             State(state.clone()),
-            AxumPath(id.to_string()),
+            UrlPath(id.to_string()),
             Query(crate::handlers::models::SyncParams { clean }),
         )
         .await;
@@ -2284,8 +2285,8 @@ mod tests {
     /// Clone executed rather than dropped as stale.
     #[tokio::test]
     async fn test_reregister_during_running_job_runs_clone_after_it() {
+        use crate::handlers::extract::JsonBody;
         use crate::models::RegisterRepoRequest;
-        use axum::Json;
         use axum::extract::State;
 
         let dir = TempDir::new().unwrap();
@@ -2296,7 +2297,7 @@ mod tests {
 
         let resp = crate::handlers::repo::register_repo_handler(
             State(state.clone()),
-            Json(RegisterRepoRequest {
+            JsonBody(RegisterRepoRequest {
                 url: "https://invalid.example/new/moved.git".into(),
                 auth_type: None,
                 branch: "main".into(),

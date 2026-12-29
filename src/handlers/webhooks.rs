@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+use crate::handlers::extract::{Path, RawBody};
 use crate::handlers::models::*;
 use crate::models::AppState;
 use crate::webhook::{Provider, WebhookAction, decide_webhook_action};
@@ -52,10 +53,11 @@ pub fn webhook_routes() -> OpenApiRouter<Arc<AppState>> {
     responses(
         (status = 200, description = "Signature valid, but the event is not a push to the tracked branch (e.g. `ping`): nothing enqueued", body = serde_json::Value),
         (status = 202, description = "Push to the tracked branch: indexing job enqueued, already queued, or deferred until the running job ends", body = serde_json::Value),
+        (status = 400, description = "The body broke off", body = ErrorResponse),
         (status = 401, description = "Invalid or missing webhook signature, or no webhook secret configured", body = ErrorResponse),
         (status = 404, description = "Repository not found", body = ErrorResponse),
         (status = 408, description = "The body did not arrive within 10 s", body = ErrorResponse),
-        (status = 413, description = "Body larger than 25 MiB (GitHub's payload cap)"),
+        (status = 413, description = "Body larger than 25 MiB (GitHub's payload cap)", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
         (status = 503, description = "Other deliveries held every turn to be read for 5 s", body = ErrorResponse),
     ),
@@ -203,9 +205,8 @@ async fn read_body_in_turn(turns: &Semaphore, request: Request) -> Result<Bytes,
             format!("{CONCURRENT_BODY_READS} webhook deliveries are being read; try again later"),
         )));
     };
-    match tokio::time::timeout(BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
-        Ok(Ok(body)) => Ok(body),
-        Ok(Err(rejection)) => Err(HandlerError::from(rejection.into_response())),
+    match tokio::time::timeout(BODY_READ_TIMEOUT, RawBody::from_request(request, &())).await {
+        Ok(body) => body.map(|RawBody(body)| body),
         Err(_) => Err(HandlerError::from(error_response(
             StatusCode::REQUEST_TIMEOUT,
             format!(

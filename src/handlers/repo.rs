@@ -1,9 +1,10 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
+use crate::handlers::extract::{JsonBody, Path};
 use crate::handlers::models::*;
 use crate::models::{AppState, AuthType};
 use crate::models::{
@@ -60,7 +61,7 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "Empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty, or starts or ends with whitespace", body = ErrorResponse),
+        (status = 400, description = "A body that is not the JSON of a registration, or is not sent as `application/json`, an empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty, or starts or ends with whitespace", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. A re-registration that only swaps a local working tree for its own `.git`, or back, keeps the index: its Clone replaces the checkout and indexes only the files whose content differs, provided the repository was indexed, no clean sync is pending and its saved index state loads. Until that Clone succeeds, registering the same URL again keeps the index too. The response message indicates whether the call was a fresh registration or a re-registration."
@@ -72,7 +73,7 @@ pub async fn get_repo_handler(
 )]
 pub async fn register_repo_handler(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<RegisterRepoRequest>,
+    JsonBody(body): JsonBody<RegisterRepoRequest>,
 ) -> Response {
     let (id, auth_type, local_path) = match validate_register_request(&body, &state.workspace_dir) {
         Ok(v) => v,
@@ -465,7 +466,7 @@ mod tests {
             branch: "main".into(),
             webhook_secret: None,
         };
-        let response = register_repo_handler(State(state.clone()), Json(body)).await;
+        let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
 
         // Give any (now-removed) background task a chance to run.
@@ -530,7 +531,7 @@ mod tests {
             branch: "main".into(),
             webhook_secret: None,
         };
-        let response = register_repo_handler(State(state.clone()), Json(body)).await;
+        let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
 
@@ -573,7 +574,7 @@ mod tests {
                 branch: "main".into(),
                 webhook_secret: None,
             };
-            register_repo_handler(State(state.clone()), Json(body))
+            register_repo_handler(State(state.clone()), JsonBody(body))
                 .await
                 .status()
         };
@@ -619,7 +620,7 @@ mod tests {
             branch: "main".into(),
             webhook_secret: None,
         };
-        let response = register_repo_handler(State(state.clone()), Json(body)).await;
+        let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
 
         let entry = state.registry.lock().unwrap().get("kept").unwrap().clone();
@@ -651,7 +652,7 @@ mod tests {
             (&tree_url, false, true),
         ] {
             let response =
-                register_repo_handler(State(state.clone()), Json(request(url, None))).await;
+                register_repo_handler(State(state.clone()), JsonBody(request(url, None))).await;
             assert_eq!(response.status(), StatusCode::ACCEPTED);
             let mut registry = state.registry.lock().unwrap();
             assert_eq!(
@@ -694,7 +695,7 @@ mod tests {
 
         let mut body = request("git@github.com:org/secretive.git", None);
         body.webhook_secret = Some("s3cret".into());
-        let response = register_repo_handler(State(state.clone()), Json(body)).await;
+        let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert_eq!(
             state
@@ -727,7 +728,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (state, mut job_rx) = create_test_state_with_rx(dir.path()).await;
         let body = request("--upload-pack=touch${IFS}pwned:x", None);
-        let response = register_repo_handler(State(state.clone()), Json(body)).await;
+        let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let json = json_body(response).await;
         assert!(json["error"].as_str().unwrap().contains("'-'"), "{json}");
@@ -745,7 +746,7 @@ mod tests {
         for blank in ["", " ", "\t\n"] {
             let mut body = request("git@github.com:org/blank.git", None);
             body.webhook_secret = Some(blank.into());
-            let response = register_repo_handler(State(state.clone()), Json(body)).await;
+            let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{blank:?}");
             let json = json_body(response).await;
             assert!(
@@ -784,7 +785,7 @@ mod tests {
         ] {
             let mut body = request("git@github.com:org/padded.git", None);
             body.webhook_secret = Some(secret.into());
-            let response = register_repo_handler(State(state.clone()), Json(body)).await;
+            let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
             assert_eq!(response.status(), want, "{secret:?}");
             if want == StatusCode::BAD_REQUEST {
                 let json = json_body(response).await;
@@ -845,7 +846,8 @@ mod tests {
             ("git@github.com:org/private.git", AuthType::Https),
         ] {
             let response =
-                register_repo_handler(State(state.clone()), Json(request(url, Some(auth)))).await;
+                register_repo_handler(State(state.clone()), JsonBody(request(url, Some(auth))))
+                    .await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             let json = json_body(response).await;
             assert!(
@@ -875,7 +877,7 @@ mod tests {
             (format!("{src}/.locks"), ".locks"),
         ] {
             let response =
-                register_repo_handler(State(state.clone()), Json(request(&url, None))).await;
+                register_repo_handler(State(state.clone()), JsonBody(request(&url, None))).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{url}");
             let json = json_body(response).await;
             let error = json["error"].as_str().unwrap();
@@ -904,7 +906,7 @@ mod tests {
             workspace.to_string_lossy().into_owned(),
         ] {
             let response =
-                register_repo_handler(State(state.clone()), Json(request(&url, None))).await;
+                register_repo_handler(State(state.clone()), JsonBody(request(&url, None))).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{url}");
             let json = json_body(response).await;
             let error = json["error"].as_str().unwrap();
@@ -926,7 +928,7 @@ mod tests {
             ("git@github.com:org/key.git", "key", AuthType::Ssh),
         ] {
             let response =
-                register_repo_handler(State(state.clone()), Json(request(url, None))).await;
+                register_repo_handler(State(state.clone()), JsonBody(request(url, None))).await;
             assert_eq!(response.status(), StatusCode::ACCEPTED);
             let stored = state.registry.lock().unwrap().get(id).unwrap().clone();
             assert_eq!(stored.auth_type, want, "{url}");

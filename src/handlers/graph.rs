@@ -1,3 +1,4 @@
+use crate::handlers::extract::{Path, Query};
 use crate::handlers::graph_map::*;
 use crate::handlers::graph_parse::*;
 use crate::handlers::graph_queries::*;
@@ -6,7 +7,7 @@ use crate::handlers::models::*;
 use crate::models::AppState;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;

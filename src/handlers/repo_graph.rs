@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use utoipa::ToSchema;
 
+use crate::handlers::extract::{Path, Query};
 use crate::handlers::models::{
     ErrorResponse, GraphEdgeResponse, HandlerError, RepoGraphNode, RepoGraphParams,
     RepoGraphResponse, RepoRelation, error_response,

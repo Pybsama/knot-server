@@ -1,9 +1,10 @@
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
 
+use crate::handlers::extract::{Path, Query};
 use crate::handlers::models::*;
 use crate::handlers::scope::{ResolvedScope, registered_ids, scope_or_error, unknown_repos_error};
 use crate::models::AppState;
@@ -19,6 +20,7 @@ use crate::rebuild::{RebuildRun, RepoDependencies, RunRefusal};
     ),
     responses(
         (status = 202, description = "Sync job enqueued, already queued, or deferred until the running job ends", body = serde_json::Value),
+        (status = 400, description = "Invalid query parameter", body = ErrorResponse),
         (status = 403, description = "`clean=true` while the server does not allow clean syncs (`KNOT_SERVER_ALLOW_CLEAN_SYNC`)", body = ErrorResponse),
         (status = 404, description = "Repository not found", body = ErrorResponse),
         (status = 409, description = "`clean=true` for a repository without a checkout to rebuild the index from", body = ErrorResponse),
@@ -63,7 +65,7 @@ const DEPENDENCIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
     responses(
         (status = 200, description = "`dry_run=true`: what the run would do", body = RebuildRun),
         (status = 202, description = "Run started, as planned", body = RebuildRun),
-        (status = 400, description = "`repo` is missing, or names a repository that is not registered", body = ErrorResponse),
+        (status = 400, description = "`repo` is missing, or names a repository that is not registered, or a query parameter is invalid", body = ErrorResponse),
         (status = 403, description = "The server does not allow clean syncs (`KNOT_SERVER_ALLOW_CLEAN_SYNC`)", body = ErrorResponse),
         (status = 409, description = "A run is active, on this node or another, or the job queue holds a single job", body = ErrorResponse),
         (status = 503, description = "Neo4j does not say which repositories depend on which", body = ErrorResponse),

@@ -1,10 +1,11 @@
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use std::sync::Arc;
 
+use crate::handlers::extract::{Path, Query};
 use crate::handlers::models::*;
 use crate::handlers::scope::{
     ResolvedScope, clamp_max_results, clamp_max_targets, registered_ids, scope_fields,
@@ -309,7 +310,7 @@ pub async fn callers_handler(
     params(GlobalSearchParams),
     responses(
         (status = 200, description = "Search results across the requested repositories (null when there are no hits)", body = serde_json::Value),
-        (status = 400, description = "Missing query or unknown repository ids", body = ErrorResponse),
+        (status = 400, description = "Missing query, unknown repository ids, or invalid query parameter", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
     description = "Semantic + structural search across one, several, or all registered repositories. \
@@ -374,7 +375,7 @@ pub async fn search_all_handler(
     params(GlobalCallersParams),
     responses(
         (status = 200, description = "Caller analysis results across the requested repositories", body = serde_json::Value),
-        (status = 400, description = "Missing entity or unknown repository ids", body = ErrorResponse),
+        (status = 400, description = "Missing entity, unknown repository ids, or invalid query parameter", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
     description = "Find all callers referencing an entity across one, several, or all registered \
@@ -508,6 +509,7 @@ pub async fn explore_handler(
     responses(
         (status = 200, description = "Dependency lookup results object", body = super::deps_response::DepsResponse),
         (status = 400, description = "Missing or invalid query parameter", body = ErrorResponse),
+        (status = 404, description = "The id is not UTF-8 (that of an unknown repository answers 200, with `diagnostics`)", body = ErrorResponse),
         (status = 500, description = "Internal server error", body = ErrorResponse),
     ),
     description = "Cross-repository dependency lookup. Returns an object with a flat dependencies array (each row carries `repo_name`, `depth`, and `via` — `null` when direct), depth report, and diagnostic details when empty.",

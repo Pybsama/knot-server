@@ -9,7 +9,6 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,6 +18,7 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 use utoipa::{IntoParams, ToSchema};
 
+use super::extract::Query;
 use super::models::error_response;
 use crate::log_buffer::{LogLine, LogStore, Service};
 
@@ -71,7 +71,7 @@ fn parse_service(service: Option<&str>) -> Result<Option<Service>, Box<Response>
     params(LogsParams),
     responses(
         (status = 200, description = "Buffered server log lines, oldest first", body = LogsResponse),
-        (status = 400, description = "Unknown service", body = super::models::ErrorResponse),
+        (status = 400, description = "Unknown service, or invalid query parameter", body = super::models::ErrorResponse),
     ),
     description = "Recent server log lines kept in memory (`KNOT_SERVER_LOG_BUFFER_LINES`, default 2000), oldest first. Only lines the `RUST_LOG` filter lets through are kept. Logs include repository URLs, local paths and git error output: do not expose this endpoint publicly.",
 )]
@@ -95,7 +95,7 @@ fn logs_response(store: &LogStore, params: &LogsParams) -> Response {
     params(LogsStreamParams),
     responses(
         (status = 200, description = "Server-Sent Events stream; each `data` is one JSON log line", content_type = "text/event-stream", body = LogLine),
-        (status = 400, description = "Unknown service", body = super::models::ErrorResponse),
+        (status = 400, description = "Unknown service, or invalid query parameter", body = super::models::ErrorResponse),
     ),
     description = "New server log lines as Server-Sent Events, starting from the moment of the request (fetch `GET /api/logs` for the buffered ones; `seq` lets a client merge both without duplicates). A client that falls too far behind skips the lines it missed. Do not expose this endpoint publicly.",
 )]

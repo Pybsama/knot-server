@@ -30,6 +30,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 use crate::config::normalize_origin;
+use crate::handlers::extract::RawBody;
 use crate::handlers::mcp_args::check_arguments;
 use crate::handlers::models::ErrorResponse;
 use crate::models::AppState;
@@ -48,7 +49,7 @@ const PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
     path = "/mcp",
     tag = "MCP",
     responses(
-        (status = 405, description = "GET is not supported: a stateless MCP server opens no server-initiated stream. The response carries 'Allow: POST, DELETE'."),
+        (status = 405, description = "GET is not supported: a stateless MCP server opens no server-initiated stream. The response carries 'Allow: POST, DELETE'.", body = ErrorResponse),
         (status = 403, description = "The Origin header names a site that is not allowed (KNOT_SERVER_MCP_ALLOWED_ORIGINS).", body = ErrorResponse),
     ),
     description = "Method probe for the MCP endpoint. A 405 with 'Allow: POST, DELETE' here is CORRECT and expected: a stateless server has no SSE stream to attach to. Use the POST operation to speak JSON-RPC.",
@@ -260,6 +261,7 @@ fn refuse_invalid_message(value: &serde_json::Value) -> Option<Response> {
         (status = 400, description = "Body is not valid JSON (-32700); is not a JSON-RPC message, e.g. no method or a null id (-32600); is a JSON-RPC batch (-32600, removed from the protocol in 2025-06-18); or the MCP-Protocol-Version header names an unsupported revision (-32000).", body = serde_json::Value),
         (status = 403, description = "The Origin header names a site that is not allowed (KNOT_SERVER_MCP_ALLOWED_ORIGINS).", body = ErrorResponse),
         (status = 406, description = "Accept header does not include application/json.", body = ErrorResponse),
+        (status = 413, description = "Body larger than 2 MiB.", body = ErrorResponse),
         (status = 415, description = "Content-Type is not application/json.", body = ErrorResponse),
     ),
     description = "Stateless MCP (Model Context Protocol) endpoint over HTTP. Serves the exact knot-mcp tool surface (search_hybrid_context, find_callers, explore_file, list_repo_dependencies, list_repositories) backed by the server's Neo4j and Qdrant connections. It never emits Mcp-Session-Id, so any node behind a load balancer can answer any request without session affinity. Troubleshooting: GET /mcp -> 405 is expected (no SSE stream); a 415 means Content-Type is not application/json; a 406 means the Accept header excludes application/json (or */*); a 403 means the request's Origin is neither a loopback origin nor listed in KNOT_SERVER_MCP_ALLOWED_ORIGINS (this page sends its own origin: list it to try /mcp here through an address other than localhost); a 404 means KNOT_SERVER_MCP_ENABLED=false."
@@ -272,7 +274,7 @@ fn refuse_invalid_message(value: &serde_json::Value) -> Option<Response> {
 pub async fn mcp_post_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    RawBody(body): RawBody,
 ) -> Response {
     if let Some(refused) = refuse_origin(&state, &headers) {
         return refused;

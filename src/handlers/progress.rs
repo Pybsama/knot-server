@@ -1,11 +1,12 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
 
+use crate::handlers::extract::Path;
 use crate::handlers::models::*;
 use crate::models::{AppState, RepoStatus};
 
