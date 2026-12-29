@@ -16,6 +16,8 @@ use semver::Version;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use crate::handlers::repo_graph::{depends_on_edges, repositories_with_node};
+use crate::handlers::scope::registered_ids;
 use crate::jobs::{JobOutcome, request_clean_sync, request_job};
 use crate::locking::{FileLock, LOCKS_DIR, try_file_lock};
 use crate::models::{AppState, JobKind, RepoEntry, RepoStatus};
@@ -34,6 +36,9 @@ const RUN_SLOTS: usize = 2;
 /// How many looks in a row a failed job may take to start the one requested
 /// while it ran, whose clean pass is this run's: it cleans up in between.
 const MAX_FAILED_LOOKS: u32 = 600;
+
+/// How long Neo4j has to say which repositories depend on which.
+const DEPENDENCIES_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What became of a repository in a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -83,6 +88,13 @@ pub struct LastIndex {
     pub last_full_rebuild_knot_version: Option<String>,
 }
 
+/// A repository rebuilt before one it depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct FollowUp {
+    pub consumer: String,
+    pub library: String,
+}
+
 /// A run, or the plan of one (`dry_run`).
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct RebuildRun {
@@ -98,6 +110,13 @@ pub struct RebuildRun {
     /// The groups of repositories to rebuild that depend on each other. No
     /// order is right for them: one may need a second clean sync.
     pub cycles: Vec<Vec<String>>,
+    /// The consumers this run rebuilt before a library, because the graph did
+    /// not know of the dependency when it started. A consumer may miss calls
+    /// into the library, until it has another clean sync. `null` in a plan,
+    /// while the run goes on, and when Neo4j could not be read at its end.
+    pub possible_follow_ups: Option<Vec<FollowUp>>,
+    /// Why a run that has ended does not tell its `possible_follow_ups`.
+    pub possible_follow_ups_error: Option<String>,
 }
 
 /// Why a run did not start.
@@ -128,6 +147,15 @@ impl LastRun {
             repo.state = state;
         }
     }
+
+    fn set_follow_ups(&self, found: Result<Vec<FollowUp>, String>) {
+        if let Some(run) = self.lock().as_mut() {
+            match found {
+                Ok(pairs) => run.possible_follow_ups = Some(pairs),
+                Err(reason) => run.possible_follow_ups_error = Some(reason),
+            }
+        }
+    }
 }
 
 /// What the graph tells of the dependencies between the registered
@@ -140,6 +168,54 @@ pub struct RepoDependencies {
     /// never indexed, or wiped by a job that did not end. That they have no
     /// edge says nothing of what depends on them (issue #102).
     pub unknown: HashSet<String>,
+}
+
+/// The dependencies between the registered repositories, or why Neo4j does
+/// not tell them.
+pub async fn registered_dependencies(state: &AppState) -> Result<RepoDependencies, String> {
+    let graph = neo4rs::Graph::new(&state.neo4j_uri, &state.neo4j_user, &state.neo4j_password)
+        .map_err(|e| e.to_string())?;
+    let ids = registered_ids(state);
+    let read = async {
+        let edges = depends_on_edges(&graph, ids.clone()).await?;
+        let known = repositories_with_node(&graph, ids.clone()).await?;
+        let unknown = ids.into_iter().filter(|id| !known.contains(id)).collect();
+        Ok::<_, neo4rs::Error>(RepoDependencies { edges, unknown })
+    };
+    match tokio::time::timeout(DEPENDENCIES_TIMEOUT, read).await {
+        Ok(dependencies) => dependencies.map_err(|e| e.to_string()),
+        Err(_) => Err(format!(
+            "no answer within {}s",
+            DEPENDENCIES_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// The consumers of `edges` to look at after a run that rebuilt `done`, in
+/// this order: those rebuilt before a library they were not `known` to depend
+/// on when it started, in the order they were rebuilt.
+fn follow_ups(
+    known: &HashSet<(String, String)>,
+    edges: &[(String, String)],
+    done: &[String],
+) -> Vec<FollowUp> {
+    let turn = |id: &String| done.iter().position(|other| other == id);
+    let mut found: Vec<_> = edges
+        .iter()
+        .filter(|edge| !known.contains(edge))
+        .filter_map(|(consumer, library)| {
+            let turns = (turn(consumer)?, turn(library)?);
+            (turns.0 < turns.1).then_some((turns, consumer, library))
+        })
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .map(|(_, consumer, library)| FollowUp {
+            consumer: consumer.clone(),
+            library: library.clone(),
+        })
+        .collect()
 }
 
 /// Which repositories need which others, directly or not.
@@ -355,6 +431,8 @@ fn plan_of(
             .map(|(_, members)| members)
             .filter(|members| members.len() > 1)
             .collect(),
+        possible_follow_ups: None,
+        possible_follow_ups_error: None,
     }
 }
 
@@ -403,6 +481,7 @@ pub fn start(
     let run = ActiveRun {
         state: Arc::clone(state),
         dependencies: Dependencies::new(ids, &known.edges),
+        known_edges: known.edges.iter().cloned().collect(),
         version,
         _lock: lock,
     };
@@ -453,6 +532,9 @@ impl Outcome {
 struct ActiveRun {
     state: Arc<AppState>,
     dependencies: Dependencies,
+    /// Those between the repositories when the run started, which gave it its
+    /// order.
+    known_edges: HashSet<(String, String)>,
     version: Version,
     /// Keeps the other nodes from starting a run.
     _lock: FileLock,
@@ -471,6 +553,7 @@ impl ActiveRun {
     async fn drive(self, order: Vec<String>) {
         let runs = &self.state.last_rebuild_run;
         let mut left_outdated = Vec::new();
+        let mut done = Vec::new();
         for id in order {
             if let Some(library) = self.dependencies.first_needed(&id, &left_outdated) {
                 tracing::warn!(
@@ -486,9 +569,34 @@ impl ActiveRun {
             if outcome.left_outdated {
                 left_outdated.push(id.clone());
             }
+            if outcome.state == RebuildState::Done {
+                done.push(id.clone());
+            }
             runs.set_state(&id, outcome.state);
         }
+        runs.set_follow_ups(self.find_follow_ups(&done).await);
         tracing::info!("Clean syncs of outdated repositories: the run has ended");
+    }
+
+    /// The [`follow_ups`] of the run, which rebuilt `done` in this order, or
+    /// why Neo4j does not tell them (issue #121).
+    async fn find_follow_ups(&self, done: &[String]) -> Result<Vec<FollowUp>, String> {
+        if done.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let now = registered_dependencies(&self.state).await.map_err(|e| {
+            let reason = format!("Neo4j does not say which repositories depend on which: {e}");
+            tracing::warn!("Consumers rebuilt before their library cannot be told: {reason}");
+            reason
+        })?;
+        let found = follow_ups(&self.known_edges, &now.edges, done);
+        for FollowUp { consumer, library } in &found {
+            tracing::warn!(
+                "'{consumer}' was rebuilt before '{library}', which it was not known to depend \
+                 on: it may miss calls into it until it has another clean sync"
+            );
+        }
+        Ok(found)
     }
 
     fn log(&self, id: &str, state: &RebuildState) {
@@ -644,6 +752,36 @@ mod tests {
         assert_eq!(ordered("app y x lib", &pairs), "lib y x app");
         let two = [("a", "b"), ("b", "a"), ("c", "d"), ("d", "c")];
         assert_eq!(ordered("a c b d", &two), "a b c d", "not interleaved");
+    }
+
+    /// `consumer>library` of each follow-up of a run that rebuilt `done`, with
+    /// the edges `before` it and `after` it.
+    fn followed_up(before: &[(&str, &str)], after: &[(&str, &str)], done: &str) -> String {
+        let known = edges(before).edges.into_iter().collect();
+        let found = follow_ups(&known, &edges(after).edges, &names(done));
+        let pairs = found
+            .iter()
+            .map(|f| format!("{}>{}", f.consumer, f.library));
+        pairs.collect::<Vec<_>>().join(" ")
+    }
+
+    /// Issue #121: only a pair that first appeared during the run, which took
+    /// it in the wrong order, is one to look at.
+    #[test]
+    fn test_follow_ups_are_the_new_pairs_rebuilt_consumer_first() {
+        let new = [("app", "lib")];
+        assert_eq!(followed_up(&[], &new, "app lib"), "app>lib");
+        assert_eq!(followed_up(&[], &new, "lib app"), "", "in the right order");
+        assert_eq!(followed_up(&new, &new, "app lib"), "", "known at the start");
+        assert_eq!(followed_up(&new, &[], "app lib"), "", "gone since");
+        // The other one is not in the run, failed or was skipped.
+        assert_eq!(followed_up(&[], &new, "app other"), "");
+        assert_eq!(followed_up(&[], &new, "other lib"), "");
+        let both_ways = [("lib", "app"), ("app", "lib")];
+        assert_eq!(followed_up(&[], &both_ways, "app lib"), "app>lib");
+        assert_eq!(followed_up(&new, &both_ways, "lib app"), "lib>app");
+        let several = [("b", "c"), ("a", "c"), ("d", "a"), ("a", "b")];
+        assert_eq!(followed_up(&[], &several, "a b c d"), "a>b a>c b>c");
     }
 
     #[test]
@@ -853,6 +991,35 @@ mod tests {
             states(&again),
             "lib:waiting, base:skipped, shop:skipped, app:waiting"
         );
+    }
+
+    /// Issue #121: a run whose last check Neo4j does not answer ends all the
+    /// same, and says so rather than that there is nothing to look at.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_run_says_when_its_follow_ups_are_unknown() {
+        let dir = TempDir::new().unwrap();
+        let (state, mut jobs) = state_with(&dir, "app lib").await;
+        let told = |run: &RebuildRun| {
+            (
+                run.possible_follow_ups.clone(),
+                run.possible_follow_ups_error.is_some(),
+            )
+        };
+        let planned = plan(&state, &names("app lib"), &edges(&[])).unwrap();
+        assert_eq!(told(&planned), (None, false));
+        start(&state, &names("app lib"), &edges(&[])).unwrap();
+        assert_eq!(run_job(&state, &mut jobs, true).await, "app");
+        assert_eq!(told(&state.last_rebuild_run.get().unwrap()), (None, false));
+        assert_eq!(run_job(&state, &mut jobs, true).await, "lib");
+        let run = finished(&state).await;
+        assert_eq!(states(&run), "app:done, lib:done");
+        assert_eq!(told(&run), (None, true));
+
+        // With one rebuilt there is no pair to look for.
+        add(&state, "app", OLD);
+        start(&state, &names("app lib"), &edges(&[])).unwrap();
+        assert_eq!(run_job(&state, &mut jobs, true).await, "app");
+        assert_eq!(told(&finished(&state).await), (Some(Vec::new()), false));
     }
 
     /// A run leaves a slot of the queue free, and waits for one.

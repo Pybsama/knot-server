@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use crate::handlers::extract::{Path, Query};
 use crate::handlers::models::*;
-use crate::handlers::scope::{ResolvedScope, registered_ids, scope_or_error, unknown_repos_error};
+use crate::handlers::scope::{ResolvedScope, scope_or_error, unknown_repos_error};
 use crate::models::AppState;
-use crate::rebuild::{RebuildRun, RepoDependencies, RunRefusal};
+use crate::rebuild::{RebuildRun, RunRefusal, registered_dependencies};
 
 #[utoipa::path(
     post,
@@ -54,9 +54,6 @@ pub async fn sync_repo_handler(
         .into_response()
 }
 
-/// How long Neo4j has to say which repositories depend on which.
-const DEPENDENCIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 #[utoipa::path(
     post,
     path = "/api/sync/outdated",
@@ -70,7 +67,7 @@ const DEPENDENCIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
         (status = 409, description = "A run is active, on this node or another, or the job queue holds a single job", body = ErrorResponse),
         (status = 503, description = "Neo4j does not say which repositories depend on which", body = ErrorResponse),
     ),
-    description = "Clean-sync, one at a time, those of the repositories in `repo` whose index an older knot than this server's built (`last_full_rebuild_knot_version` older or null), each library before the repositories depending on it, as an upgrade note may ask. The order comes from the dependencies their manifests declare. A repository that is not outdated, or has no checkout to rebuild from, is `skipped` with the reason. When a library fails, or is skipped while outdated, those depending on it are `blocked` and the others go on. `cycles` lists the repositories that depend on each other, for which no order is right. The run lives in the memory of the node that accepted it: if that node stops, the rest is not requested, and the same request goes on with what is left. `dry_run=true` returns the plan and requests nothing; it adds two fields to each repository, to choose which ones to send in `repo` when an upgrade note names some languages only: `extensions`, the number of files by extension in its last index (`{\"java\": 120, \"ts\": 34}`, null when unknown), and `last_full_rebuild_knot_version`. Allowed by `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.",
+    description = "Clean-sync, one at a time, those of the repositories in `repo` whose index an older knot than this server's built (`last_full_rebuild_knot_version` older or null), each library before the repositories depending on it, as an upgrade note may ask. The order comes from the dependencies their manifests declare. A repository that is not outdated, or has no checkout to rebuild from, is `skipped` with the reason. When a library fails, or is skipped while outdated, those depending on it are `blocked` and the others go on. `cycles` lists the repositories that depend on each other, for which no order is right. A dependency that first appears during the run is not in its order: once the run has ended, `possible_follow_ups` lists the consumers it rebuilt before such a library, which may miss calls into it until they have another clean sync. The run lives in the memory of the node that accepted it: if that node stops, the rest is not requested, and the same request goes on with what is left. `dry_run=true` returns the plan and requests nothing; it adds two fields to each repository, to choose which ones to send in `repo` when an upgrade note names some languages only: `extensions`, the number of files by extension in its last index (`{\"java\": 120, \"ts\": 34}`, null when unknown), and `last_full_rebuild_knot_version`. Allowed by `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`.",
 )]
 pub async fn sync_outdated_handler(
     State(state): State<Arc<AppState>>,
@@ -140,28 +137,6 @@ fn selected_repos(state: &AppState, raw: Option<&str>) -> Result<Vec<String>, Ha
         Ok(ResolvedScope::Scope(scope)) => Ok(scope.filter_names()),
         Ok(ResolvedScope::NoRepositories) => Ok(Vec::new()),
         Err(unknown) => Err(unknown_repos_error(&unknown).into()),
-    }
-}
-
-/// The dependencies between the registered repositories, or why Neo4j does
-/// not tell them.
-async fn registered_dependencies(state: &AppState) -> Result<RepoDependencies, String> {
-    use crate::handlers::repo_graph::{depends_on_edges, repositories_with_node};
-    let graph = neo4rs::Graph::new(&state.neo4j_uri, &state.neo4j_user, &state.neo4j_password)
-        .map_err(|e| e.to_string())?;
-    let ids = registered_ids(state);
-    let read = async {
-        let edges = depends_on_edges(&graph, ids.clone()).await?;
-        let known = repositories_with_node(&graph, ids.clone()).await?;
-        let unknown = ids.into_iter().filter(|id| !known.contains(id)).collect();
-        Ok::<_, neo4rs::Error>(RepoDependencies { edges, unknown })
-    };
-    match tokio::time::timeout(DEPENDENCIES_TIMEOUT, read).await {
-        Ok(dependencies) => dependencies.map_err(|e| e.to_string()),
-        Err(_) => Err(format!(
-            "no answer within {}s",
-            DEPENDENCIES_TIMEOUT.as_secs()
-        )),
     }
 }
 
