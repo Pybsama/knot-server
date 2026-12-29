@@ -168,11 +168,14 @@ Once the user confirms, send it without
 ```bash
 curl -sS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/sync/outdated?repo=all" | jq .run_id
 curl -sS "${KNOT_SERVER_URL:-http://localhost:3000}/api/sync/outdated" \
-  | jq '{finished_at, repositories: [.repositories[] | select(.state != "done")]}'
+  | jq '{finished_at, repositories: [.repositories[] | select(.state != "done")], possible_follow_ups}'
 ```
 
 - `failed` gives the `reason`; `blocked` names the library to fix first (`blocked_by`).
   Fix the cause and send the request again: what is done is skipped.
+- `possible_follow_ups` (knot-server 0.28.3, `null` until the run has ended) lists the
+  consumers rebuilt before a library newly linked to them, which may miss calls into it:
+  clean-sync each `consumer`. The same bulk request does not, since it skips them.
 - `403`: as for a clean sync. `409`: a run is active on some node, or the job queue
   holds a single job. `503`: Neo4j does not answer. `404` on the GET: this node has no run.
 - A run ends with its node: after a restart, send the request again.

@@ -1060,7 +1060,7 @@
       "request": {
         "method": "GET",
         "header": [],
-        "description": "The last run of clean syncs this node accepted, with the state of each repository. 404 when there is none.",
+        "description": "The last run of clean syncs this node accepted, with the state of each repository. Once it has ended, `possible_follow_ups` lists the consumers it rebuilt before a library newly linked to them, which may need another clean sync (issue #121). 404 when there is none.",
         "url": {
           "raw": "http://localhost:3000/api/sync/outdated",
           "protocol": "http",

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [Unreleased]
+
+### Added
+- **A run of `POST /api/sync/outdated` names the consumers it rebuilt before a library newly linked to them** ([#121](https://github.com/raultov/knot-server/issues/121)). A dependency that first appears during the run, because a manifest gained it or a new knot version finds it, is not in its order, and the consumer may miss calls into the library. Once the run has ended, `possible_follow_ups` lists these pairs (`{"consumer": "app", "library": "lib"}`): a clean sync of each consumer is enough. `possible_follow_ups_error` says why when Neo4j does not tell them.
+
+### Changed
+- **knot 1.39.1**, from 1.39.0 ([#120](https://github.com/raultov/knot-server/issues/120); [release notes](https://github.com/raultov/knot/releases/tag/v1.39.1)):
+  - A Maven project that leaves its `groupId` to its `<parent>` is linked to its consumers (knot#261). A renamed dependency is linked to the package it is on, not to the repository called like its alias, in `Cargo.toml` (knot#264) and in `package.json` (knot#265), and nothing is read from a comment of a `build.gradle` or a `Jenkinsfile` (knot#263). A dependency with `workspace = true` has the version of its workspace.
+  - Python: `@router.delete("/items")` is no longer a call to the `delete` of its file (knot#267). Calls on the `as` name of a `with` (knot#262) and on what a method annotated `-> Self` returns (knot#268) have their caller, a function keeps what it imports to itself (knot#269), and reading an attribute of a function is no reference to a method of a class.
+
+  Upgrade every node, then clean-sync the outdated repositories, as the upgrade note in the README tells.
+- **A registration whose body does not parse answers `400`** ([#118](https://github.com/raultov/knot-server/issues/118)), no longer `415` or `422`, which `openapi.json` did not declare.
+
+### Fixed
+- **A node of a cluster reported its own old run, completed at 100%, as the progress of another node's** ([#113](https://github.com/raultov/knot-server/issues/113)), during that run and after it, and for a repository registered anew under the same id. While a job fetches the source, `/progress` is `idle` instead of the end of the run before.
+- **A file that upstream had deleted stayed in the index** when the server had been stopped while git wrote it ([#114](https://github.com/raultov/knot-server/issues/114)), even after a clean sync. A sync now removes from a checkout what is not in its commit.
+- **A node of a cluster exported the gauges of a deleted registration** once another node had registered the repository again ([#115](https://github.com/raultov/knot-server/issues/115)).
+- **`install-admin-skills.sh` deleted the user's own files that mention `knot-server`** ([#116](https://github.com/raultov/knot-server/issues/116)): a note in `~/.agents/skills`, an `/index` command, a file in `.knot-server-agent-skills/`. It deletes those the previous installer wrote, by the lines they begin with.
+- **`install-admin-skills.sh` could overwrite the backup of the original `opencode.json`** ([#117](https://github.com/raultov/knot-server/issues/117)) with one it had already edited, in the same second. Each backup has a name of its own.
+- **Refused requests answered in plain text** ([#118](https://github.com/raultov/knot-server/issues/118)): a query parameter or a body that does not parse, an id that is not UTF-8, and a body that is too large. They answer `{"error": "<reason>"}`, with a status `openapi.json` declares.
+- **The `knot-server-index` skill registered a directory again, and rebuilt its index, when it was registered as `file://<path>` or with a `/` at the end** ([#119](https://github.com/raultov/knot-server/issues/119)). It syncs it.
+
+### Tests
+- E2e: a suite of its own for `install-admin-skills.sh`, which needs no database. Test K2 checks every refusal against `openapi.json`, progress cluster scenarios 6 and 7 a repository that both nodes have run, recovery Test AR the files of a killed git, and lifecycle Test J the lookup of the index skill. Index updates Tests BD and BE cover the dependencies and the Python calls of knot 1.39.1, and Test BF the follow-ups of a run.
+
 ## [0.28.2] - 2026-12-28
 
 ### Changed

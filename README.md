@@ -289,6 +289,36 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   file or directory that an earlier version may have written to through a link a repository commits.
 > - Registering a repository with a `webhook_secret` that starts or ends with whitespace answers
 >   `400`. One already registered goes on working, except with GitLab, where it never did.
+>
+> ⚠️ **Upgrading to v0.28.3 (knot 1.39.1) — dependencies between repositories, and Python calls.**
+> - Upgrade every node of a cluster first: one still on 0.28.2 writes the old dependencies and calls.
+>   Then clean-sync the outdated repositories, on a node running with
+>   `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. A plain sync gives the fixes only to the files it indexes
+>   again.
+>
+>   ```bash
+>   curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" | jq   # the plan
+>   curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all" | jq                # start it
+>   curl -s "http://localhost:3000/api/sync/outdated" | jq           # until finished_at is not null
+>   ```
+> - One that the plan gives as `skipped` for another `reason` than being up to date is still
+>   outdated: if others depend on it, register it again before you start. Once the run has ended, look
+>   at the `failed` and `blocked` ones.
+> - The run cannot order a consumer and a library that only this version links. Once it has ended,
+>   `possible_follow_ups` lists the consumers it rebuilt first, which may miss calls into that
+>   library: clean-sync each of them (`POST /api/repos/:id/sync?clean=true`). The same bulk request
+>   again skips them, as already rebuilt.
+> - No example picks the ids this time: `extensions` shows which repositories hold Python (`py`), not
+>   what a manifest says. To rebuild less, choose by hand those holding Python, and those with a
+>   `pom.xml` without a `groupId` or a `version` of its own, `package =` or `workspace = true` in a
+>   `Cargo.toml`, an `npm:` alias in a `package.json`, or commented-out code in a `build.gradle` or a
+>   `Jenkinsfile`.
+> - Dependencies and callers that were wrong go away: a dependency on the repository called like an
+>   alias, or in a comment, and the calls that `@router.delete(...)` made to a function called
+>   `delete`.
+> - A registration whose body does not parse answers `400`, no longer `415` or `422`, and every
+>   refusal is JSON (`{"error": "<reason>"}`).
+> - While a node of a cluster is still on 0.28.2, `/progress` can be `idle` for a run that has ended.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -454,10 +484,10 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
 - **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). While Neo4j or Qdrant does not answer, it answers `503` and deletes nothing: repeat it once they do. If one fails halfway, it answers `503` too and the repository stays registered, in `error`, for the DELETE to be repeated. When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when a store is down at that moment, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks
-- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it; when that one is in another node's queue, which may be gone with its node, a job is queued on this node too, and the first to start runs. A remote repository whose checkout is missing, incomplete (a clone cut short) or a clone of another URL than the registered one is cloned again, after the same check of the source as a registration's: if it fails, the index and the checkout are kept. A checkout that cannot be read for any other reason ends the job in `error`, as a failed fetch does; if that lasts, register the repository again. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
+- **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it; when that one is in another node's queue, which may be gone with its node, a job is queued on this node too, and the first to start runs. A remote repository whose checkout is missing, incomplete (a clone cut short) or a clone of another URL than the registered one is cloned again, after the same check of the source as a registration's: if it fails, the index and the checkout are kept. A checkout that cannot be read for any other reason ends the job in `error`, as a failed fetch does; if that lasts, register the repository again. A sync leaves in a checkout the files of its commit and no others, such as those that a job cut short left behind. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
 
   A sync updates the edges of the unchanged files that use a declaration it adds, removes or changes, but only within the repository. A consumer indexed before its library declares what it calls gets the edge once the calling file is indexed again, or with a clean sync of the consumer: a sync of the library, or of a consumer whose calling file has not changed, does not add it. Index libraries first.
-- **`GET /api/repos/:id/progress`**: Get live indexing progress. Note that progress reflects the latest pipeline run and resets when a new sync starts. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
+- **`GET /api/repos/:id/progress`**: Get live indexing progress. Note that progress reflects the latest pipeline run, whichever node of a cluster runs it, and resets when a new sync starts: it is `idle` while the job fetches the source (`cloning`, `pulling`). Once the run has ended, only the node that ran it still reports it, and the others are `idle`. If the server is restarted during indexing, progress may show as `idle` until the next scheduled sync auto-heals it.
 
   | Field | Meaning |
   |-------|---------|
@@ -479,7 +509,7 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   ```
 
   The per-batch write lines (`Upserted N vectors into Qdrant`, `Upserted N entity nodes into Neo4j`, `Ingesting batch of N entities…`, …) are logged at DEBUG: `RUST_LOG=info,knot=debug` brings them back.
-- **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry resolves via the in-process `ProgressTracker` first, then falls back to the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `stage_percent` as `null`, and `0` for `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
+- **`GET /api/progress`**: Batch progress for every registered repository in a single call, with the fields above. For a repository in `error`, `error` carries the failure reason (`last_error`). Each entry comes from the in-process `ProgressTracker` if this node ran the repository last, and otherwise from the on-disk snapshot at `<workspace>/progress/<id>.json` (written by whichever node is currently indexing that repo), so a request served by node B reports the real progress of a job running on node A. A job run by a node on knot-server 0.16.1 or earlier reports `stage_percent` as `null`, and `0` for `total_entities` and the relationship counters. Ideal for refreshing a UI dropdown with one HTTP request.
 - **Change check** (off by default): with `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` set, a node checks at that interval the source of every `indexed` repository with no job queued, pending or running, and enqueues a sync only for those whose source changed since their last successful job. It suits local sources, which have no webhook, and remotes that cannot reach the server. It only looks at sources: an index whose vectors are gone is the vector check's, below.
   - **Git remote**: the commit of the tracked branch, or tag, as `git ls-remote` reads it, against the commit the last job checked out. One `ls-remote` per repository per check, four at a time, at most 30 s each, never prompting for credentials.
   - **Local source**: the paths, sizes and modification times of the files a sync mirrors (`.gitignore` and the skipped directories apply), against those read before the last job's mirror. Only file metadata is read, so an edit, a new or deleted file, or a branch switch shows; an edit that keeps a file's size and modification time does not. A file the mirror copies that changes all the time, such as a log or a local database, triggers a sync on every check: add it to `.gitignore`.
@@ -581,10 +611,24 @@ curl -s -X POST "http://localhost:3000/api/sync/outdated?repo=all&dry_run=true" 
 - The order comes from the dependencies declared in the manifests (`DEPENDS_ON`), also through
   registered repositories that were not asked for. Without Neo4j to read them, it answers `503`.
   A repository the graph does not know (never indexed, or wiped by a job that did not end) goes
-  first, as the library it may be. If it depends on another one of the list, it may need a second
-  clean sync.
+  first, as the library it may be.
   `cycles` lists the repositories that depend on each other: no order is right for them, and one
   may need a second clean sync.
+- A dependency that first appears during the run is not in its order: a manifest gained it since its
+  last index, a new knot version finds it, or the graph did not know the repository. The consumer may
+  then be rebuilt before the library, and miss calls into it. Once the run has ended,
+  `possible_follow_ups` lists these pairs, such as `{"consumer": "app", "library": "lib"}`. A call
+  *may* be missing: a clean sync of the consumer brings it back, and the same bulk request does not,
+  since it skips what is rebuilt. This requests one for each:
+
+  ```bash
+  curl -s "http://localhost:3000/api/sync/outdated" | jq -r '[.possible_follow_ups[]?.consumer] | unique[]' |
+    while read -r id; do curl -s -X POST "http://localhost:3000/api/repos/$id/sync?clean=true" | jq; done
+  ```
+
+  It is `[]` when there is none, and `null` in a plan, while the run goes on, and when Neo4j did not
+  answer at its end: `possible_follow_ups_error` then says why. It covers the repositories this run
+  rebuilt, and the libraries their own manifests declare.
 - One run at a time in a cluster: another request answers `409` meanwhile. So does a server with
   `KNOT_SERVER_QUEUE_CAPACITY=1`, since a run leaves a slot of the queue to other requests.
 - Only the node that accepted the run shows it, and it ends with that node: the clean sync already
@@ -745,7 +789,7 @@ Caveats:
 ### 📖 Interactive API Documentation (Swagger UI)
 
 - **`GET /docs`**: Interactive Swagger UI page where you can browse every endpoint, inspect request/response schemas, and execute live "Try it out" requests — no external tools needed. The header shows the `knot-server` version, the linked `knot` library version, and the OpenAPI 3.1 stamp side by side, so you always know which versions produced the spec.
-- **`GET /api-docs/openapi.json`**: Raw OpenAPI 3.1 JSON spec for importing into Postman, Insomnia, or generating client SDKs.
+- **`GET /api-docs/openapi.json`**: Raw OpenAPI 3.1 JSON spec for importing into Postman, Insomnia, or generating client SDKs. A refused request answers a `4xx` its operation declares there, in JSON: a body or a query parameter that does not parse is a `400` with `{"error": "<reason>"}`.
 - **Postman Collection**: We also include a `knot-server.postman_collection.json` file in the repository root to help you quickly test the API with Postman.
 
 The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crates/utoipa) and embedded directly in the binary — no external CDN or internet access required.
@@ -997,6 +1041,7 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 |---------|---------|
 | `GET /mcp` → `405` + `Allow: POST, DELETE` | **Correct.** A stateless server opens no SSE stream, so there is nothing to attach to. Compliant clients tolerate this. |
 | `406 Not Acceptable` | The `Accept` header excludes `application/json` (and `*/*` / `type/*`). Use a JSON-capable client or set `Accept: application/json`. |
+| `413 Payload Too Large` | The body is larger than 2 MiB. |
 | `415 Unsupported Media Type` | `Content-Type` is not `application/json`. |
 | `403 Forbidden` | The request's `Origin` is neither a loopback origin nor listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. Only browser pages send `Origin`, Swagger UI's "Try it out" included: to use it on `/mcp` through another address than `localhost`, list that address's origin (e.g. `http://knot.internal:3000`). |
 | `400` + `code -32600` | The body is a JSON-RPC **batch** (removed from the protocol in 2025-06-18: send one message per request), or JSON that is not a JSON-RPC message: no `method`, a null or non-integer `id`, `jsonrpc` other than `"2.0"`. |
@@ -1857,8 +1902,9 @@ scrape_configs:
 the stage in its `stage` label (`parsing`, `ingesting`, `resolving_references`, …), from 0 to 100.
 Both keep one series per stage, and the series of a stage already passed keeps its last value:
 select the current stage (the series updated last) rather than summing or averaging them.
-The gauges of a repository are no longer exported once it is deleted, on any node; its
-`knot_indexing_jobs_total` counters stay until the server restarts.
+The gauges of a repository are no longer exported once it is deleted, on any node, even if it
+has been registered again since; its `knot_indexing_jobs_total` counters stay until the server
+restarts.
 
 #### Registry & Queue
 
