@@ -26,6 +26,10 @@
 #  BI. A comment or a $ in a Java mapping annotation is read as javac does: the
 #      handler has that route and no other. One built from a constant of a
 #      Kotlin file follows a push editing only that file (knot 1.39.2, #125).
+#  BK. A constant in a Java route is that of the type naming it: of another
+#      type, of each controller of a file, or of a type nested in another file,
+#      also once a push edits the controllers alone (knot 1.39.3, knot#279,
+#      knot#283, knot#284).
 #   H. A dependency removed from a consumer's Cargo.toml loses its
 #      DEPENDS_ON edge and its /deps entry on the next sync (knot#68).
 #   I. A cloned repository whose .knot/index_state.json is truncated syncs:
@@ -55,7 +59,8 @@
 #      and a gitignored props file left nearer in the checkout supplies no
 #      version (knot#94, knot#98, knot#99).
 #  BJ. The <Version> nested in a PackageReference is the package's, and the
-#      project has its own (knot 1.39.2, knot#278, #125).
+#      project has its own (knot 1.39.2, knot#278, #125). A VersionOverride
+#      comes before the central version (knot 1.39.3, knot#280).
 #   Q. A URL ending in '/.' or '/..', or named like an entry of the workspace,
 #      is rejected with 400, and the workspace, its parent and the other
 #      repositories' checkouts and locks are left in place (#34).
@@ -328,6 +333,62 @@ else
     fail "sync of the Kotlin edit completed"
 fi
 expect "$(endpoint_names "$RT_ID")" = "$RT_METADATA,GET /items/v2,GET /owners" "the Java route follows a push editing only Routes.kt"
+
+# ── Test BK: the constant of a route by the type naming it (knot 1.39.3, knot#279, knot#283, knot#284) ──
+echo -e "\n${CYAN}Test BK: a constant in a Java route is that of the type naming it${NC}"
+RC="$FIXTURE_DIR/routeconst-src/src/main/java/com/qa/rc"
+mkdir -p "$RC"
+cat > "$RC/ApiPaths.java" <<'JAVA'
+package com.qa.rc;
+
+public final class ApiPaths {
+    public static final String BASE = "/api";
+
+    public static final class Items {
+        public static final String ALL = "/items";
+    }
+}
+JAVA
+cat > "$RC/Controllers.java" <<'JAVA'
+package com.qa.rc;
+
+@RestController
+class First {
+    static final String BASE = "/first";
+
+    @GetMapping(BASE)
+    public String own() { return ""; }
+
+    @GetMapping(ApiPaths.BASE)
+    public String api() { return ""; }
+}
+
+@RestController
+class Second {
+    static final String BASE = "/second";
+
+    @GetMapping(BASE)
+    public String own() { return ""; }
+
+    @GetMapping(ApiPaths.Items.ALL)
+    public String items() { return ""; }
+}
+JAVA
+make_bare routeconst
+
+RC_ID=$(register_repo "$FIXTURE_DIR/routeconst.git")
+echo "  registered as '$RC_ID'"
+wait_indexed "$RC_ID" || exit 1
+RC_ROUTES="GET /api,GET /first,GET /items,GET /second"
+expect "$(endpoint_names "$RC_ID")" = "$RC_ROUTES" "each route has the constant it names"
+printf '// edited\n' >> "$RC/Controllers.java"
+push_change routeconst "touch the controllers only"
+if sync_and_wait "$RC_ID"; then
+    pass "sync of the controllers completed"
+else
+    fail "sync of the controllers completed"
+fi
+expect "$(endpoint_names "$RC_ID")" = "$RC_ROUTES" "and still has it once the controllers are indexed alone"
 
 # ── Test H: a dependency removed from a manifest (knot#68) ──
 echo -e "\n${CYAN}Test H: a dependency removed from Cargo.toml loses its DEPENDS_ON edge${NC}"
@@ -661,15 +722,18 @@ fi
 expect "$(nuget_dependencies "$CS_ID")" = "nuget:Newtonsoft.Json:2.0.0" "sync: the version follows the pushed props"
 expect "$(entities_holding "$CS_ID" "-marker")" -eq 0 "the gitignored props supplies no version"
 
-# ── Test BJ: the version of a package in an element of its own (knot 1.39.2, knot#278, #125) ──
-echo -e "\n${CYAN}Test BJ: the <Version> nested in a PackageReference is the package's, not the project's${NC}"
+# ── Test BJ: the version a project gives a package (knot 1.39.2 and 1.39.3, knot#278, knot#280, #125) ──
+echo -e "\n${CYAN}Test BJ: a nested <Version> is the package's, not the project's, and a VersionOverride comes before the central one${NC}"
 mkdir -p "$FIXTURE_DIR/csnested"
+printf '<Project>\n  <ItemGroup>\n    <PackageVersion Include="Polly" Version="7.0.0" />\n  </ItemGroup>\n</Project>\n' \
+    > "$FIXTURE_DIR/csnested/Directory.Packages.props"
 cat > "$FIXTURE_DIR/csnested/App.csproj" <<'XML'
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <PackageReference Include="Serilog">
       <Version>9.8.7</Version>
     </PackageReference>
+    <PackageReference Include="Polly" VersionOverride="8.0.0" />
   </ItemGroup>
   <PropertyGroup>
     <Version>1.4.0</Version>
@@ -679,7 +743,7 @@ XML
 NV_ID=$(register_repo "$FIXTURE_DIR/csnested")
 echo "  registered as '$NV_ID'"
 wait_indexed "$NV_ID" || exit 1
-expect "$(nuget_dependencies "$NV_ID")" = "nuget:Serilog:9.8.7" "the package has the version nested in it"
+expect "$(nuget_dependencies "$NV_ID")" = "nuget:Polly:8.0.0,nuget:Serilog:9.8.7" "each package has the version the project gives it"
 expect "$(curl -sf --max-time 60 "$BASE_URL/api/repos/$NV_ID/deps" | jq -r '.diagnostics.identity.version')" = 1.4.0 \
     "the project has that of its PropertyGroup"
 
@@ -987,6 +1051,7 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - explore (REST, /mcp) handles a filename with an apostrophe
   - Java static-import and Kotlin route constants follow a push
   - A Java route has its path next to a comment, with a $ or from a Kotlin constant
+  - A constant in a Java route is that of the type naming it, nested in another file too
   - A dependency removed from a manifest leaves DEPENDS_ON and /deps
   - A cloned repository with a corrupt index state re-indexes in full
   - A .knot a repository commits, a link or a state, is not that of its jobs
@@ -996,7 +1061,7 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - Gitignored and symlinked files feed no route, client call or entity
   - this.m() keeps its grandparent's method after a subclass-only sync
   - A .csproj follows a push editing only Directory.Packages.props
-  - The version nested in a PackageReference is not that of the project
+  - The version nested in a PackageReference is not that of the project, and a VersionOverride is that of the package
   - A URL ending in '/.' or '/..' is rejected and deletes nothing
   - The token of a URL is in no id, answer, log line or name in the workspace
   - A queue, batch, concurrency, Rayon pool or poll interval of 0, or over knot's maximum, stops the server at startup
