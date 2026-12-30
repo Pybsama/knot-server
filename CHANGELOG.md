@@ -51,7 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Objective-C: `callers` finds `Motor.boost`, a method without arguments (knot#254). Methods with names of one or two letters, messages with `i++`, the methods after an `#else` and every name of `@property int width, height;` are indexed (knot#257 to knot#260).
   - `/mcp`: the `path` `.` of `list_files` lists every file instead of none (knot#255), and `list_repo_dependencies` refuses a blank `repo_name` (knot#256).
 
-  Upgrade every node, then clean-sync the repositories holding JavaScript, TypeScript or Objective-C. The upgrade note in the README picks them from the dry run.
+  Upgrade every node, then clean-sync the repositories holding JavaScript, TypeScript or Objective-C. The upgrade note in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md) picks them from the dry run.
 - **A `webhook_secret` that starts or ends with whitespace is rejected with `400`** ([#108](https://github.com/raultov/knot-server/issues/108)), as an empty one is. HTTP drops that whitespace from the header GitLab's token comes in, so no delivery could match it.
 
 ### Security
@@ -81,7 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A C# type is no longer bound to one of the same name in TypeScript, Python or C++ (knot#245), nor a method that a JavaScript or TypeScript object lacks to that of another object of its file (knot#246). `p.store.open()`, on an object in a class field, has its caller in the file of the class too (knot#247).
   - `/mcp` refuses a `repo_name` without a name (`""`, `[""]`), which searched every repository (knot#249).
 
-  Upgrade every node, then clean-sync the repositories holding JavaScript, TypeScript or C#, or headers with Objective-C. The upgrade note in the README picks them from the dry run.
+  Upgrade every node, then clean-sync the repositories holding JavaScript, TypeScript or C#, or headers with Objective-C. The upgrade note in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md) picks them from the dry run.
 
 ### Fixed
 - **`POST /api/sync/outdated` rebuilt a consumer before its library when a clean pass of the library had been cut short** ([#102](https://github.com/raultov/knot-server/issues/102)), and its calls into the library were lost. A clean pass now leaves the repository and its dependencies in the graph until they are written again. A repository the graph does not know, as 0.28.0 could leave one, goes before the others.
@@ -372,7 +372,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A liveness probe on it now restarts the node during a database outage: use it as a readiness probe.
 
 ### Changed
-- **knot 1.25.0** ([#54](https://github.com/raultov/knot-server/issues/54)), from 1.24.2. Read the README's upgrade note before upgrading.
+- **knot 1.25.0** ([#54](https://github.com/raultov/knot-server/issues/54)), from 1.24.2. Read the upgrade note in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md) before upgrading.
   - knot#125: a full run keeps the edges other repositories hold into the repository (see above).
   - knot#126: a Java receiver typed `Outer.Zeta` (a field, `new Outer.Zeta()`) binds within the `Outer` the file imports, never a same-named `Outer.Zeta` of another package. A method only that other class declares binds to nothing, and `extends Outer.Zeta` gets its `EXTENDS` edge.
   - knot#127: Python `Outer.Worker(1)` calls `Outer.Worker.__init__`, not the `__init__` of another `Worker`.
@@ -412,7 +412,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The README states the graph defaults the server applies** ([#49](https://github.com/raultov/knot-server/issues/49)). `GET /api/repos/{id}/graph/expand` has no fixed `depth=1`: it takes `depth`, default 2, like `/graph`. Without `relationships`, an entity's subgraph follows `CALLS,REFERENCES,CONTAINS`; only the overview follows `CALLS,EXTENDS,IMPLEMENTS`. `/docs` states these defaults too.
 
 ### Changed
-- **knot 1.24.2** ([#50](https://github.com/raultov/knot-server/issues/50)), from 1.23.0. Read the README's upgrade note before upgrading.
+- **knot 1.24.2** ([#50](https://github.com/raultov/knot-server/issues/50)), from 1.23.0. Read the upgrade note in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md) before upgrading.
   - 1.24.1: a member of a nested class in Java, Kotlin or Python carries every class around it in its FQN, and its class contains it. `execute` in `Outer.Worker` was `qa.Outer.execute`, contained in `Outer`, so its `super.run()` resolved against `Outer`'s hierarchy. It is now `qa.Outer.Worker.execute`, and its `super.run()` calls `WorkerBase.run`. A nested Python class is `Outer.Worker`, where it was `Worker`.
   - 1.24.0: an inherited Java or Groovy call binds to the base class of the caller's own package, not to a same-named base class of another package.
   - 1.24.2: `[Progress]` log lines have a percentage per stage (see the `/graph` entries below), and the per-batch write lines move to DEBUG.
