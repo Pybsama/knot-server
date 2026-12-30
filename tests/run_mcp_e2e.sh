@@ -412,6 +412,11 @@ run_protocol_error_checks() {
     accept_status=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$base/mcp" \
         -H "Content-Type: application/json" -H "Accept: text/plain" --data-binary "{}")
     assert_eq "$accept_status" "406" "M5[$label]: Accept without JSON is 406"
+
+    accept_status=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$base/mcp" \
+        -H "Content-Type: application/json" -H "Accept: text/event-stream" \
+        -H "Accept: application/json" --data-binary '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+    assert_eq "$accept_status" "200" "M5[$label]: JSON in the second of two Accept lines is 200 (#124)"
 }
 
 cat > "$TMP/batch.json" <<'JSON'

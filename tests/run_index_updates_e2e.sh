@@ -55,6 +55,11 @@
 #      dependency in a comment. A function of that npm package has its caller,
 #      `workspace = true` has the version of the workspace, and a commented
 #      stage of a Jenkinsfile is no entity (knot 1.39.1, #120).
+#  BH. A consumer is linked, over REST and /mcp, to the Maven project it names
+#      with ${project.groupId}, to a crate of [target.'cfg(unix)'.dependencies],
+#      to an optional npm dependency, and to a Gradle project with a task that
+#      has a group of its own. A Maven plugin without a groupId is one of
+#      org.apache.maven.plugins (knot 1.39.2, #125).
 #  AN. A file deleted by one sync and restored by a later one gets back the
 #      CALLS of the unchanged file that uses it (knot 1.33.0, knot#182).
 #  AV. A TypeScript function exported as default and imported under another
@@ -734,6 +739,11 @@ bd_file() {
     mkdir -p "$(dirname "$FIXTURE_DIR/$1")"
     printf '%s\n' "${@:2}" > "$FIXTURE_DIR/$1"
 }
+# bd_deps <repo> [more of the query]: its direct dependencies.
+bd_deps() {
+    curl -sf --max-time 60 "$BASE_URL/api/repos/$1/deps?max_depth=1${2:-}" |
+        jq -r '[.dependencies[].repo_name] | sort | join(",")'
+}
 # The libraries, and the homonyms of the aliases.
 bd_file bdparent/pom.xml '<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.bd</groupId>' \
     '<artifactId>base</artifactId><version>4.2</version></parent><artifactId>bd-parent</artifactId></project>'
@@ -765,10 +775,6 @@ for BD_REPO in bdparent bdnet bdwire bduikit bdkit bdlive bddead bdshop; do
     register_repo "$FIXTURE_DIR/$BD_REPO" > /dev/null && wait_indexed "$BD_REPO" || BD_INDEXED=false
 done
 if [ "$BD_INDEXED" = true ]; then
-    bd_deps() {
-        curl -sf --max-time 60 "$BASE_URL/api/repos/$1/deps?max_depth=1${2:-}" |
-            jq -r '[.dependencies[].repo_name] | sort | join(",")'
-    }
     expect "$(bd_deps bdshop)" = bdlive,bdnet,bdparent,bduikit "the consumer depends on these four, and on no homonym"
     expect "$(bd_deps bdparent '&reverse=true')" = bdshop "the project without a groupId of its own has its consumer"
     expect "$(mcp_list_deps_text bdshop 1 false | grep -o 'bd[a-z]*' | grep -v bdshop | sort -u | paste -sd,)" \
@@ -784,6 +790,42 @@ if [ "$BD_INDEXED" = true ]; then
         "and one in a comment is none"
 else
     fail "the libraries, their homonyms and the consumer are indexed"
+fi
+
+# ── Test BH: dependencies that manifests write in other ways (knot 1.39.2, #125) ──
+echo -e "\n${CYAN}Test BH: a consumer is linked through an expression, a target table, an optional dependency and to its Gradle library${NC}"
+# The libraries.
+bd_file bhcore/pom.xml '<project><modelVersion>4.0.0</modelVersion><groupId>com.bh</groupId><artifactId>core</artifactId>' \
+    '<version>1.0</version></project>'
+bd_file bhunix/Cargo.toml '[package]' 'name = "bhunix"' 'version = "1.0.0"' 'edition = "2021"'
+bd_file bhfast/package.json '{ "name": "bhfast", "version": "1.0.0" }'
+bd_file bhtask/settings.gradle "rootProject.name = 'bhtask'"
+bd_file bhtask/build.gradle 'task manual {' "    group = 'documentation'" '}' "group = 'com.bh'"
+# The consumer.
+# shellcheck disable=SC2016 # ${project.groupId} is Maven's
+bd_file bhshop/jvm/pom.xml '<project><modelVersion>4.0.0</modelVersion><groupId>com.bh</groupId><artifactId>shop</artifactId>' \
+    '<version>1.0</version><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>core</artifactId>' \
+    '<version>1.0</version></dependency></dependencies><build><plugins><plugin>' \
+    '<artifactId>maven-surefire-plugin</artifactId><version>3.2.5</version></plugin></plugins></build></project>'
+bd_file bhshop/rust/Cargo.toml '[package]' 'name = "shop-rust"' 'version = "1.0.0"' 'edition = "2021"' '' \
+    "[target.'cfg(unix)'.dependencies]" 'bhunix = "1"'
+bd_file bhshop/web/package.json '{ "name": "shop-web", "version": "1.0.0", "optionalDependencies": { "bhfast": "^1.0.0" } }'
+bd_file bhshop/gradle/build.gradle 'dependencies {' "    implementation 'com.bh:bhtask:1.0'" '}'
+BH_INDEXED=true
+for BH_REPO in bhcore bhunix bhfast bhtask bhshop; do
+    register_repo "$FIXTURE_DIR/$BH_REPO" > /dev/null && wait_indexed "$BH_REPO" || BH_INDEXED=false
+done
+if [ "$BH_INDEXED" = true ]; then
+    expect "$(bd_deps bhshop)" = bhcore,bhfast,bhtask,bhunix "the consumer depends on the four libraries"
+    for BH_REPO in bhcore bhunix bhfast bhtask; do
+        expect "$(bd_deps "$BH_REPO" '&reverse=true')" = bhshop "$BH_REPO has its consumer"
+    done
+    expect "$(mcp_list_deps_text bhshop 1 false | grep -o 'bh[a-z]*' | grep -v bhshop | sort -u | paste -sd,)" \
+        = bhcore,bhfast,bhtask,bhunix "/mcp lists the same ones"
+    expect "$(neo4j_query_rows "MATCH (e:Entity {repo_name: 'bhshop', kind: 'build_plugin'}) RETURN e.name")" \
+        = org.apache.maven.plugins:maven-surefire-plugin:3.2.5 "the plugin without a groupId is one of Maven's own"
+else
+    fail "the libraries and the consumer are indexed"
 fi
 
 # ── Test AN: a deleted file restored by a later sync (knot 1.33.0, knot#182) ──
@@ -1097,6 +1139,7 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - Callers of a Java annotation list the methods it is written on
   - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics
   - A renamed, inherited or commented dependency links a consumer to the right repository, or to none
+  - So does one written with an expression, for some targets or as optional, or on a Gradle project with a task
   - A file restored by a later sync gets its unchanged callers back
   - A TypeScript call goes to the method of the value it is made on
   - A call or a type is not bound to a homonym of another language or object

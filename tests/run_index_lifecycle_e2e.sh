@@ -23,6 +23,9 @@
 #      follows a push editing only the constants file (knot#80).
 #   G. A Kotlin route whose const val is declared nowhere resolves once a
 #      push adds a file of its package declaring it (knot#81).
+#  BI. A comment or a $ in a Java mapping annotation is read as javac does: the
+#      handler has that route and no other. One built from a constant of a
+#      Kotlin file follows a push editing only that file (knot 1.39.2, #125).
 #   H. A dependency removed from a consumer's Cargo.toml loses its
 #      DEPENDS_ON edge and its /deps entry on the next sync (knot#68).
 #   I. A cloned repository whose .knot/index_state.json is truncated syncs:
@@ -51,9 +54,14 @@
 #   P. A .csproj follows a push editing only its Directory.Packages.props,
 #      and a gitignored props file left nearer in the checkout supplies no
 #      version (knot#94, knot#98, knot#99).
+#  BJ. The <Version> nested in a PackageReference is the package's, and the
+#      project has its own (knot 1.39.2, knot#278, #125).
 #   Q. A URL ending in '/.' or '/..', or named like an entry of the workspace,
 #      is rejected with 400, and the workspace, its parent and the other
 #      repositories' checkouts and locks are left in place (#34).
+#  BG. The token of a URL without a path is not in the repository's id, nor is
+#      that of a URL with three slashes in the API: no answer, log line or
+#      name in the workspace holds it (#122).
 #   R. KNOT_SERVER_QUEUE_CAPACITY, POLL_INTERVAL_SECS, BATCH_SIZE or
 #      INGEST_CONCURRENCY set to 0 stops the server at startup with an error
 #      naming the variable (#35), and so does BATCH_SIZE or INGEST_CONCURRENCY
@@ -278,6 +286,48 @@ else
     fail "sync of the new constants file completed"
 fi
 expect "$(endpoint_names "$KT_ID")" = "GET /meta/v3/info" "the route resolves without touching the controller"
+
+# ── Test BI: a comment, a $ and a Kotlin constant in a Java route (knot 1.39.2, #125) ──
+echo -e "\n${CYAN}Test BI: a Java route has the path its annotation gives it, next to a comment, with a \$ or from Kotlin${NC}"
+RT="$FIXTURE_DIR/javaroutes-src/src/main"
+mkdir -p "$RT/java/com/qa/rt" "$RT/kotlin/com/qa/rt"
+items_route() {
+    printf 'package com.qa.rt\n\nconst val ITEMS = "/items/%s"\n' "$1" > "$RT/kotlin/com/qa/rt/Routes.kt"
+}
+items_route v1
+cat > "$RT/java/com/qa/rt/ShopController.java" <<'JAVA'
+package com.qa.rt;
+
+@RestController
+public class ShopController {
+    @GetMapping(/* don't cache */ "/owners")
+    public String owners() { return ""; }
+
+    @GetMapping("/$metadata")
+    public String metadata() { return ""; }
+
+    @GetMapping(RoutesKt.ITEMS)
+    public String items() { return ""; }
+}
+JAVA
+make_bare javaroutes
+
+RT_ID=$(register_repo "$FIXTURE_DIR/javaroutes.git")
+echo "  registered as '$RT_ID'"
+wait_indexed "$RT_ID" || exit 1
+# shellcheck disable=SC2016 # /$metadata is the path
+RT_METADATA='GET /$metadata'
+expect "$(endpoint_names "$RT_ID")" = "$RT_METADATA,GET /items/v1,GET /owners" "each route has its path"
+expect "$(curl -sf --max-time 60 "$BASE_URL/api/repos/$RT_ID/callers?entity=ShopController.metadata" |
+    jq -r '[.routes_to[]?.name] | join(",")')" = "$RT_METADATA" "the handler of $RT_METADATA has that route and no other"
+items_route v2
+push_change javaroutes "edit the Kotlin constant only"
+if sync_and_wait "$RT_ID"; then
+    pass "sync of the Kotlin edit completed"
+else
+    fail "sync of the Kotlin edit completed"
+fi
+expect "$(endpoint_names "$RT_ID")" = "$RT_METADATA,GET /items/v2,GET /owners" "the Java route follows a push editing only Routes.kt"
 
 # ── Test H: a dependency removed from a manifest (knot#68) ──
 echo -e "\n${CYAN}Test H: a dependency removed from Cargo.toml loses its DEPENDS_ON edge${NC}"
@@ -595,10 +645,10 @@ CS_ID=$(register_repo "$FIXTURE_DIR/csprops.git")
 echo "  registered as '$CS_ID'"
 wait_indexed "$CS_ID" || exit 1
 nuget_dependencies() {
-    neo4j_query_rows "MATCH (e:Entity {repo_name: '$CS_ID', kind: 'build_dependency'}) RETURN e.name ORDER BY e.name" |
+    neo4j_query_rows "MATCH (e:Entity {repo_name: '$1', kind: 'build_dependency'}) RETURN e.name ORDER BY e.name" |
         paste -sd, -
 }
-expect "$(nuget_dependencies)" = "nuget:Newtonsoft.Json:1.0.0" "clone: the version comes from the root props"
+expect "$(nuget_dependencies "$CS_ID")" = "nuget:Newtonsoft.Json:1.0.0" "clone: the version comes from the root props"
 # A gitignored props file nearer the project, left in the checkout.
 write_props "$WORKSPACE_DIR/$CS_ID/src/App/Directory.Packages.props" 9.9.9-ignored-marker
 write_props "$CS/Directory.Packages.props" 2.0.0
@@ -608,8 +658,30 @@ if sync_and_wait "$CS_ID"; then
 else
     fail "sync of the props edit completed"
 fi
-expect "$(nuget_dependencies)" = "nuget:Newtonsoft.Json:2.0.0" "sync: the version follows the pushed props"
+expect "$(nuget_dependencies "$CS_ID")" = "nuget:Newtonsoft.Json:2.0.0" "sync: the version follows the pushed props"
 expect "$(entities_holding "$CS_ID" "-marker")" -eq 0 "the gitignored props supplies no version"
+
+# ── Test BJ: the version of a package in an element of its own (knot 1.39.2, knot#278, #125) ──
+echo -e "\n${CYAN}Test BJ: the <Version> nested in a PackageReference is the package's, not the project's${NC}"
+mkdir -p "$FIXTURE_DIR/csnested"
+cat > "$FIXTURE_DIR/csnested/App.csproj" <<'XML'
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Serilog">
+      <Version>9.8.7</Version>
+    </PackageReference>
+  </ItemGroup>
+  <PropertyGroup>
+    <Version>1.4.0</Version>
+  </PropertyGroup>
+</Project>
+XML
+NV_ID=$(register_repo "$FIXTURE_DIR/csnested")
+echo "  registered as '$NV_ID'"
+wait_indexed "$NV_ID" || exit 1
+expect "$(nuget_dependencies "$NV_ID")" = "nuget:Serilog:9.8.7" "the package has the version nested in it"
+expect "$(curl -sf --max-time 60 "$BASE_URL/api/repos/$NV_ID/deps" | jq -r '.diagnostics.identity.version')" = 1.4.0 \
+    "the project has that of its PropertyGroup"
 
 # ── Test Q: an id that is not a directory of its own (#34) ──
 echo -e "\n${CYAN}Test Q: a URL ending in '/.' or '/..', or named like a workspace entry, is rejected and deletes nothing${NC}"
@@ -640,6 +712,26 @@ wait_idle
 expect_kept "${KEPT[@]}"
 expect "$(curl -sf "$BASE_URL/api/repos" | jq '[.repositories[] | select(.id | IN(".", "..", ".locks"))] | length')" \
     = 0 "no repository registered under '.', '..' or '.locks'"
+
+# ── Test BG: the credentials of a URL, in the id and in every answer (#122) ──
+echo -e "\n${CYAN}Test BG: the token of a repository at the root of its host is not in its id, nor anywhere the API shows${NC}"
+BG_TOKEN=faketoken122
+# Nothing listens on port 9: the jobs fail, and log what they tried.
+for CASE in "127.0.0.1-9|http://$BG_TOKEN@127.0.0.1:9/.git" "127.0.0.1-9|http://someone:$BG_TOKEN@127.0.0.1:9" \
+    "threeslashes|http:///$BG_TOKEN@127.0.0.1:9/threeslashes.git"; do
+    URL=${CASE#*|}
+    expect "$(register_url "$URL")" = "202 ${CASE%%|*}" "registering $URL gives the id '${CASE%%|*}'"
+done
+wait_idle
+# Which of the two its input holds: the token, or the id of the last repository.
+bg_shown() {
+    grep -oE "$BG_TOKEN|threeslashes" | sort -u | paste -sd,
+}
+for ROUTE in api/repos api/progress api/logs metrics; do
+    expect "$(curl -s "$BASE_URL/$ROUTE" | bg_shown)" = threeslashes "/$ROUTE names the repository and shows no token"
+done
+expect "$(bg_shown < "$SERVER_LOG")" = threeslashes "the server log names the repository and shows no token"
+expect "$(find "$WORKSPACE_DIR" | bg_shown)" = threeslashes "no name in the workspace holds the token"
 
 # ── Test R: a count or period of 0 (#35), or over knot's maximum (knot#139, knot#145) ──
 echo -e "\n${CYAN}Test R: a queue, batch, concurrency, Rayon pool or poll interval of 0, or a batch, concurrency or Rayon pool over knot's maximum, stops the server at startup${NC}"
@@ -894,6 +986,7 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - A repository registered on a tag syncs and follows the moved tag
   - explore (REST, /mcp) handles a filename with an apostrophe
   - Java static-import and Kotlin route constants follow a push
+  - A Java route has its path next to a comment, with a $ or from a Kotlin constant
   - A dependency removed from a manifest leaves DEPENDS_ON and /deps
   - A cloned repository with a corrupt index state re-indexes in full
   - A .knot a repository commits, a link or a state, is not that of its jobs
@@ -903,7 +996,9 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - Gitignored and symlinked files feed no route, client call or entity
   - this.m() keeps its grandparent's method after a subclass-only sync
   - A .csproj follows a push editing only Directory.Packages.props
+  - The version nested in a PackageReference is not that of the project
   - A URL ending in '/.' or '/..' is rejected and deletes nothing
+  - The token of a URL is in no id, answer, log line or name in the workspace
   - A queue, batch, concurrency, Rayon pool or poll interval of 0, or over knot's maximum, stops the server at startup
   - A local source at or inside <workspace>/<id> is rejected and kept
   - A blank or padded webhook secret is rejected, and a blank one stored earlier counts as none

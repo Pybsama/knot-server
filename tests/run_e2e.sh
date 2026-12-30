@@ -810,6 +810,25 @@ if [ "$INDEXED_OK" = "true" ]; then
       exit 1
     fi
 
+    # ── Test G27: a direction with capitals, and an unknown one (#123) ──
+    echo -e "\n${CYAN}Test G27: direction=Outgoing is outgoing, and an unknown direction is refused${NC}"
+    # main calls getUser, which calls nothing.
+    G27_NAMES=""
+    for DIRECTION in outgoing Outgoing both; do
+      G27_NAMES+="$DIRECTION:$(curl -s "$BASE_URL/api/repos/$REPO_ID/graph?entity=getUser&relationships=CALLS&kinds=functions&direction=$DIRECTION" \
+        | jq -r '[.nodes[]?.name] | sort | join(",")') "
+    done
+    G27_CODES=""
+    for ROUTE in "graph?entity=getUser" "graph/expand?entity=getUser" "graph?kinds=classes"; do
+      G27_CODES+="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/repos/$REPO_ID/$ROUTE&direction=sideways") "
+    done
+    if [ "$G27_NAMES" = "outgoing:getUser Outgoing:getUser both:getUser,main " ] && [ "$G27_CODES" = "400 400 400 " ]; then
+      echo -e "${GREEN}PASS${NC}: $G27_NAMES, and 400 for 'sideways' on an entity, its expansion and the overview"
+    else
+      echo -e "${RED}FAIL${NC}: nodes=\"$G27_NAMES\", statuses of an unknown direction=\"$G27_CODES\""
+      exit 1
+    fi
+
     # Test F: List repos shows status indexed
     echo -e "\n${CYAN}Test F: List contains indexed repo${NC}"
     LIST=$(curl -sf "$BASE_URL/api/repos")
