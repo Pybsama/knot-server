@@ -299,16 +299,17 @@ pub async fn mcp_post_handler(
         );
     }
 
+    // A client may send each type it accepts in a line of its own (issue #124).
     let accepts_json = headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
-            v.split(',').any(|part| {
-                let mime = part.split(';').next().unwrap_or_default().trim();
-                mime.eq_ignore_ascii_case("application/json")
-                    || mime.eq_ignore_ascii_case("*/*")
-                    || mime.ends_with("/*")
-            })
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| {
+            let mime = part.split(';').next().unwrap_or_default().trim();
+            mime.eq_ignore_ascii_case("application/json")
+                || mime.eq_ignore_ascii_case("*/*")
+                || mime.ends_with("/*")
         });
     if !accepts_json {
         return error_json_response(
@@ -946,6 +947,27 @@ mod tests {
         );
         let resp = mcp_app().await.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_ACCEPTABLE);
+    }
+
+    /// Issue #124: only the first line of a repeated Accept header was read.
+    #[tokio::test]
+    async fn accept_is_read_from_every_header_line() {
+        let ping = r#"{"jsonrpc": "2.0", "id": 1, "method": "ping"}"#;
+        for (second, want) in [
+            ("application/json", StatusCode::OK),
+            ("text/plain", StatusCode::NOT_ACCEPTABLE),
+        ] {
+            let mut req = request_with_headers(
+                "POST",
+                Some("application/json"),
+                Some("text/event-stream"),
+                ping,
+            );
+            req.headers_mut()
+                .append(header::ACCEPT, HeaderValue::from_static(second));
+            let resp = mcp_app().await.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), want, "text/event-stream, then {second}");
+        }
     }
 
     // ── Cycle 7: tools/call error semantics ──────────────────────────
