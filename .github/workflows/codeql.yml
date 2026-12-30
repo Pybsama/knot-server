@@ -1,7 +1,8 @@
 # CodeQL code scanning of knot-server's own code: the Rust sources and the
 # workflows. tests/ is left out: its Java files are samples the E2E suites
 # index, and its scripts only drive those suites. GitHub's default setup
-# cannot leave folders out, hence this advanced setup.
+# cannot leave folders out, hence this advanced setup. The unit tests, in
+# `#[cfg(test)]` modules, are left out too: their made-up secrets are not leaks.
 #
 # CodeQL finds the models in .github/codeql/extensions on its own: they tell it
 # that a local source can be any path by design.
@@ -31,6 +32,9 @@ jobs:
       fail-fast: false
       matrix:
         language: [ actions, rust ]
+    env:
+      # Read by the Rust extractor: compile without `cfg(test)`.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: "-test"
     steps:
       - uses: actions/checkout@v6
       - uses: github/codeql-action/init@v4
