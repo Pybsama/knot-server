@@ -149,14 +149,16 @@ pub async fn run(
     Ok(())
 }
 
-/// The lines of git's stderr that are not progress.
+/// The lines of git's stderr that are not progress, without the credentials
+/// of the URLs in them.
 fn messages(stderr: &str) -> String {
-    stderr
+    let lines = stderr
         .split(['\n', '\r'])
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.contains("% (") && !line.ends_with(", done."))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    crate::redact::redact_urls(&lines)
 }
 
 #[cfg(test)]

@@ -410,6 +410,8 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   > A private repository needs an SSH URL (`git@github.com:owner/repo.git`) and the SSH key
   > mounted into the server (see [SSH credentials for private repositories](#ssh-credentials-for-private-repositories)):
   > an `https://` URL fails with `could not read Username`, since the server has no HTTPS credentials.
+  > Do not put a token in the URL: the logs and `last_error` hide it, but `GET /api/repos` returns the
+  > URL as it was registered, and the API has no authentication.
 
   > **Local filesystem paths in `url`:** When `url` is an absolute path to a directory
   > on the local filesystem (e.g. `/home/raul/workspace/my-app`, or the same
@@ -817,7 +819,7 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
 
   Each line: `{ "seq": 42, "timestamp": "2026-11-28T10:15:30.123Z", "level": "INFO", "target": "knot_server::worker", "service": "worker", "repo_id": "my-repo", "message": "..." }` (`repo_id` comes from the event or its innermost span that records one, and is omitted when there is none; other event fields are appended to `message` as `key=value`). `seq` restarts from 1 when the server restarts.
 
-  > **Security:** logs include repository URLs, local paths and git error output, and `/api/logs*` has no authentication, like the rest of the API. Do not expose them publicly; keep the API on an internal network or behind an authenticating reverse proxy.
+  > **Security:** logs include repository URLs (with `***` for any credentials in them), local paths and git error output, and `/api/logs*` has no authentication, like the rest of the API. Do not expose them publicly; keep the API on an internal network or behind an authenticating reverse proxy.
 - **Distributed Locking**: File-based locking (`<workspace>/.locks/<repo_id>.lock`) allows multiple `knot-server` instances to share a single NFS/EFS workspace, ensuring only one instance indexes a given repository at a time. Lock files live outside the repository directories, so wiping a repository's local dir (fresh clone, failure cleanup) never lets a second node acquire a lock that is still held.
 - **Background Scheduler**: Automatically detects and cleans up stale locks, and periodically re-indexes repositories that haven't been synced recently. With the change check on, it also syncs, within minutes, only the repositories whose source changed. The [vector check](#-indexing--webhooks) syncs, at startup and on every poll, those whose vectors are gone from Qdrant.
 

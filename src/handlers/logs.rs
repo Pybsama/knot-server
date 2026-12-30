@@ -73,7 +73,7 @@ fn parse_service(service: Option<&str>) -> Result<Option<Service>, Box<Response>
         (status = 200, description = "Buffered server log lines, oldest first", body = LogsResponse),
         (status = 400, description = "Unknown service, or invalid query parameter", body = super::models::ErrorResponse),
     ),
-    description = "Recent server log lines kept in memory (`KNOT_SERVER_LOG_BUFFER_LINES`, default 2000), oldest first. Only lines the `RUST_LOG` filter lets through are kept. Logs include repository URLs, local paths and git error output: do not expose this endpoint publicly.",
+    description = "Recent server log lines kept in memory (`KNOT_SERVER_LOG_BUFFER_LINES`, default 2000), oldest first. Only lines the `RUST_LOG` filter lets through are kept. Logs include repository URLs (with `***` for any credentials in them), local paths and git error output: do not expose this endpoint publicly.",
 )]
 pub async fn logs_handler(Query(params): Query<LogsParams>) -> Response {
     logs_response(crate::log_buffer::global(), &params)

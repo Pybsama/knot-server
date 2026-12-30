@@ -492,7 +492,7 @@ async fn run_git_phase(repo: &RepoEntry, action: &GitAction) -> anyhow::Result<O
         "Worker: starting {} for '{}' from {}",
         action_label(action),
         repo.id,
-        repo.url
+        crate::redact::redact_urls(&repo.url)
     );
     match action {
         GitAction::LocalSync => {
@@ -1739,6 +1739,46 @@ mod tests {
             local_path.join(".git").exists(),
             "fallback fresh-clone must have created the local repo"
         );
+    }
+
+    /// Neither the registration of a URL with credentials nor its job writes
+    /// them to the log, which `/api/logs` serves.
+    #[tokio::test]
+    async fn test_url_credentials_are_not_logged() {
+        use crate::handlers::extract::JsonBody;
+        use crate::log_buffer::{LogCaptureLayer, LogStore};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let store = Arc::new(LogStore::new(100));
+        let subscriber =
+            tracing_subscriber::registry().with(LogCaptureLayer::new(Arc::clone(&store)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let dir = TempDir::new().unwrap();
+        let state = create_test_state(dir.path()).await;
+        // Nothing listens on port 1.
+        let body = crate::models::RegisterRepoRequest {
+            url: "http://someone:FAKE@127.0.0.1:1/app.git".into(),
+            auth_type: None,
+            branch: "main".into(),
+            webhook_secret: None,
+        };
+        crate::handlers::register_repo_handler(axum::extract::State(state.clone()), JsonBody(body))
+            .await;
+        let repo = state.registry.lock().unwrap().get("app").unwrap().clone();
+        assert!(repo.url.contains("FAKE"), "git needs them");
+        let failed = run_git_phase(&repo, &GitAction::FreshClone).await;
+        assert!(failed.is_err());
+
+        let lines = store.snapshot(None, None);
+        for begins in ["Registered repository", "Worker: starting", "Cloning"] {
+            let line = lines.iter().find(|line| line.message.starts_with(begins));
+            let message = &line.expect(begins).message;
+            assert!(
+                message.contains("http://***@127.0.0.1:1/app.git"),
+                "{message}"
+            );
+        }
+        assert!(lines.iter().all(|line| !line.message.contains("FAKE")));
     }
 
     /// Issue #67: a job that fails while the registry file is empty cannot

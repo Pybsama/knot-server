@@ -151,7 +151,7 @@ pub async fn register_repo_handler(
             "Registered"
         },
         id,
-        body.url,
+        crate::redact::redact_urls(&body.url),
         auth_type
     );
 

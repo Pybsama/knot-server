@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [Unreleased]
+
+### Security
+- **The credentials of a repository URL were written to the log**, which `/api/logs` serves, and to `last_error` when its clone or fetch failed. A URL such as `https://<token>@host/repo.git` now has `***` there in their place. `GET /api/repos` still returns the URL as it was registered: do not put a token in it.
+
 ## [0.28.3] - 2026-12-29
 
 ### Added

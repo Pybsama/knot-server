@@ -13,6 +13,7 @@ mod metrics;
 mod models;
 mod progress_store;
 mod rebuild;
+mod redact;
 mod registry;
 mod repo_gauges;
 mod scheduler;

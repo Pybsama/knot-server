@@ -7,6 +7,7 @@ use anyhow::Context as _;
 
 use crate::git_process;
 use crate::models::RepoEntry;
+use crate::redact::redact_urls;
 use crate::state_dir;
 
 /// How long the check before a fresh clone and the change check wait for
@@ -33,7 +34,7 @@ pub async fn run_git_clone(repo: &RepoEntry) -> anyhow::Result<()> {
             .with_context(|| format!("removing {} to clone into it", repo.local_path))?;
     }
 
-    tracing::info!("Cloning {} to {}", repo.url, repo.local_path);
+    tracing::info!("Cloning {} to {}", redact_urls(&repo.url), repo.local_path);
 
     let mut cmd = tokio::process::Command::new("git");
     // `origin` whatever `clone.defaultRemoteName` says: pulls and
@@ -72,9 +73,9 @@ async fn remote_kind(repo: &RepoEntry, preferred: TrackedKind) -> anyhow::Result
     anyhow::ensure!(
         output.status.success(),
         "source {} is unreachable (git ls-remote exit code {:?}): {}",
-        repo.url,
+        redact_urls(&repo.url),
         output.status.code(),
-        String::from_utf8_lossy(&output.stderr).trim()
+        redact_urls(String::from_utf8_lossy(&output.stderr).trim())
     );
     // git takes the names for patterns: `refs/heads/mai*` lists
     // `refs/heads/main`, which is not the branch asked for (issue #84).
@@ -89,7 +90,11 @@ async fn remote_kind(repo: &RepoEntry, preferred: TrackedKind) -> anyhow::Result
 }
 
 fn branch_not_found(repo: &RepoEntry) -> anyhow::Error {
-    anyhow::anyhow!("branch '{}' not found in {}", repo.branch, repo.url)
+    anyhow::anyhow!(
+        "branch '{}' not found in {}",
+        repo.branch,
+        redact_urls(&repo.url)
+    )
 }
 
 /// `git ls-remote` of `refs` in `repo.url`, which never prompts for
@@ -112,7 +117,7 @@ async fn ls_remote(repo: &RepoEntry, refs: &[String]) -> anyhow::Result<std::pro
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "git ls-remote {} gave no answer within {}s",
-                repo.url,
+                redact_urls(&repo.url),
                 LS_REMOTE_TIMEOUT.as_secs()
             )
         })?;
@@ -391,9 +396,9 @@ pub async fn remote_revision(repo: &RepoEntry) -> anyhow::Result<String> {
     anyhow::ensure!(
         output.status.success(),
         "git ls-remote {} failed (exit code {:?}): {}",
-        repo.url,
+        redact_urls(&repo.url),
         output.status.code(),
-        String::from_utf8_lossy(&output.stderr).trim()
+        redact_urls(String::from_utf8_lossy(&output.stderr).trim())
     );
     let listing = String::from_utf8_lossy(&output.stdout);
     tracked_commit(&listing, &branch, &tag, tracks_tag)
@@ -832,12 +837,13 @@ mod tests {
     }
 
     /// Issue #76: a remote asking for credentials fails the check at once,
-    /// with git's reason.
+    /// with git's reason. No error shows the credentials of the URL: git hides
+    /// them itself, except a token given as the user name.
     #[tokio::test]
     async fn test_a_remote_asking_for_credentials_is_an_error() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/private.git", listener.local_addr().unwrap());
+        let host = listener.local_addr().unwrap();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let _ = socket.read(&mut [0u8; 4096]).await;
@@ -850,9 +856,19 @@ mod tests {
             }
         });
         let dir = TempDir::new().unwrap();
-        let repo = create_test_repo_entry("private", url, &dir.path().join("private"));
-        let err = check_remote_reachable(&repo).await.unwrap_err();
-        assert!(err.to_string().contains("unreachable"), "{err:#}");
+        for user in ["", "FAKE@", "someone:FAKE@"] {
+            let url = format!("http://{user}{host}/private.git");
+            let repo = create_test_repo_entry("private", url, &dir.path().join("private"));
+            let check = check_remote_reachable(&repo).await.unwrap_err();
+            assert!(check.to_string().contains("unreachable"), "{check:#}");
+            let revision = remote_revision(&repo).await.unwrap_err();
+            let clone = run_git_clone(&repo).await.unwrap_err();
+            for err in [check, revision, clone] {
+                let err = format!("{err:#}");
+                assert!(err.contains(&host.to_string()), "{err}");
+                assert!(!err.contains("FAKE"), "{err}");
+            }
+        }
     }
 
     #[tokio::test]
