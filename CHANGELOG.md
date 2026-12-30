@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
-## [Unreleased]
+## [0.28.5] - 2026-12-30
 
 ### Security
 - **The token of a repository URL could be part of the repository's id** ([#122](https://github.com/raultov/knot-server/issues/122)), which every route, log line and metric shows without authentication. A repository at the root of its host, registered as `https://<token>@host/`, got the id `<token>-host`: it is `host` now. The API and the logs also hide the credentials of a URL with three slashes, `http:///<token>@host/repo.git`, which git reads as if it had two.
