@@ -410,8 +410,8 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   > A private repository needs an SSH URL (`git@github.com:owner/repo.git`) and the SSH key
   > mounted into the server (see [SSH credentials for private repositories](#ssh-credentials-for-private-repositories)):
   > an `https://` URL fails with `could not read Username`, since the server has no HTTPS credentials.
-  > Do not put a token in the URL: the logs and `last_error` hide it, but `GET /api/repos` returns the
-  > URL as it was registered, and the API has no authentication.
+  > Do not put a token in the URL: the API and the logs show `***` in its place, but `repos.json` in
+  > the workspace and the `.git/config` of the checkout hold it in plain text.
 
   > **Local filesystem paths in `url`:** When `url` is an absolute path to a directory
   > on the local filesystem (e.g. `/home/raul/workspace/my-app`, or the same
@@ -478,6 +478,7 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
    > a file replaced by a symlink leaves it, since symlinks are not mirrored.
 - **`GET /api/repos`**: List all registered repositories, along with their current status (`pending`, `queued`, `cloning`, `pulling`, `indexing`, `indexed`, `error`) and last indexed timestamp.
 - **`GET /api/repos/:id`**: Retrieve detailed information about a specific repository. Both endpoints return, for each repository:
+  - `url`: the URL as it was registered, with `***` for any credentials in it;
   - `has_webhook_secret`: whether a webhook secret is configured (the secret itself is never returned);
   - `last_error`: why the last job failed (e.g. the `git ls-remote` output for an unreachable source), until a later job succeeds;
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;

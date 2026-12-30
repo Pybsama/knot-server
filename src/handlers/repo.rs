@@ -19,7 +19,7 @@ use crate::registry::JobRequest;
     responses(
         (status = 200, description = "List of all registered repositories", body = RepoListResponse),
     ),
-    description = "List all registered Git repositories with their current status and metadata. Webhook secrets are never returned: `has_webhook_secret` tells whether one is configured. `last_full_rebuild_knot_version` is the knot version that last rebuilt a repository's index from scratch (a clean sync, or the clone after registration), null when unknown: use it to track which repositories still need the clean sync an upgrade note asks for. It records provenance only, not that the index is current.",
+    description = "List all registered Git repositories with their current status and metadata. Webhook secrets are never returned: `has_webhook_secret` tells whether one is configured. Any credentials in a `url` are returned as `***`. `last_full_rebuild_knot_version` is the knot version that last rebuilt a repository's index from scratch (a clean sync, or the clone after registration), null when unknown: use it to track which repositories still need the clean sync an upgrade note asks for. It records provenance only, not that the index is current.",
 )]
 pub async fn list_repos_handler(State(state): State<Arc<AppState>>) -> Response {
     let response = RepoListResponse {
@@ -39,7 +39,7 @@ pub async fn list_repos_handler(State(state): State<Arc<AppState>>) -> Response 
         (status = 200, description = "Repository details", body = RepoView),
         (status = 404, description = "Repository not found", body = ErrorResponse),
     ),
-    description = "Get detailed information about a single registered repository: its status, `last_error` (why the last job failed, until a job succeeds), `resync_pending`, `clean_pending` and `last_full_rebuild_knot_version` (the knot version that last rebuilt its index from scratch, null when unknown). The webhook secret is never returned.",
+    description = "Get detailed information about a single registered repository: its status, `last_error` (why the last job failed, until a job succeeds), `resync_pending`, `clean_pending` and `last_full_rebuild_knot_version` (the knot version that last rebuilt its index from scratch, null when unknown). The webhook secret is never returned, and any credentials in the `url` are returned as `***`.",
 )]
 pub async fn get_repo_handler(
     State(state): State<Arc<AppState>>,

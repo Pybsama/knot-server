@@ -141,7 +141,7 @@ pub async fn progress_handler(
 fn repo_progress(state: &AppState, repo: &crate::models::RepoEntry) -> ProgressResponse {
     let mut response = raw_repo_progress(state, repo);
     if response.error.is_none() && repo.status == RepoStatus::Error {
-        response.error = repo.last_error.clone();
+        response.error = repo.shown_last_error();
     }
     response
 }

@@ -151,6 +151,7 @@ pub struct VectorLocation {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct RepoView {
     pub id: String,
+    /// The URL as registered, with `***` for any credentials in it.
     pub url: String,
     pub auth_type: AuthType,
     pub local_path: String,
@@ -182,6 +183,12 @@ pub struct RepoView {
 }
 
 impl RepoEntry {
+    /// `last_error` without the credentials of the URLs in it, which versions
+    /// before 0.28.4 recorded.
+    pub fn shown_last_error(&self) -> Option<String> {
+        self.last_error.as_deref().map(crate::redact::redact_urls)
+    }
+
     /// The webhook secret, unless there is none or it is blank, as an
     /// earlier version stored it (issue #38): anyone can sign with that.
     pub fn configured_webhook_secret(&self) -> Option<&str> {
@@ -211,14 +218,14 @@ impl From<&RepoEntry> for RepoView {
     fn from(entry: &RepoEntry) -> Self {
         Self {
             id: entry.id.clone(),
-            url: entry.url.clone(),
+            url: crate::redact::redact_urls(&entry.url),
             auth_type: entry.auth_type.clone(),
             local_path: entry.local_path.clone(),
             branch: entry.branch.clone(),
             has_webhook_secret: entry.configured_webhook_secret().is_some(),
             last_indexed: entry.last_indexed.clone(),
             status: entry.status.clone(),
-            last_error: entry.last_error.clone(),
+            last_error: entry.shown_last_error(),
             resync_pending: entry.pending_job.is_some(),
             clean_pending: entry.clean_generation.is_some(),
             last_full_rebuild_knot_version: entry.last_full_rebuild_knot_version.clone(),
@@ -938,6 +945,20 @@ mod tests {
         assert_eq!(json["has_webhook_secret"], true);
         assert_eq!(json["last_error"], "boom");
         assert_eq!(json["resync_pending"], true);
+    }
+
+    #[test]
+    fn test_repo_view_hides_url_credentials() {
+        let json = r#"{"id":"r","url":"https://someone:FAKE@host/r.git","auth_type":"https","local_path":"/tmp/r","last_error":"source https://someone:FAKE@host/r.git is unreachable"}"#;
+        let entry: RepoEntry = serde_json::from_str(json).unwrap();
+        let view = RepoView::from(&entry);
+        assert_eq!(view.url, "https://***@host/r.git");
+        assert_eq!(
+            view.last_error.unwrap(),
+            "source https://***@host/r.git is unreachable"
+        );
+        let stored = serde_json::to_string(&entry).unwrap();
+        assert!(stored.contains("someone:FAKE"), "git needs them");
     }
 
     #[test]
