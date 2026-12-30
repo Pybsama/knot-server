@@ -777,24 +777,21 @@ mod tests {
     async fn test_webhook_secret_has_no_outer_whitespace() {
         let dir = TempDir::new().unwrap();
         let (state, mut job_rx) = create_test_state_with_rx(dir.path()).await;
-        for (secret, want) in [
+        for (value, want) in [
             (" padded ", StatusCode::BAD_REQUEST),
             ("newline\n", StatusCode::BAD_REQUEST),
             ("\ttab", StatusCode::BAD_REQUEST),
             ("contraseña con espacios", StatusCode::ACCEPTED),
         ] {
             let mut body = request("git@github.com:org/padded.git", None);
-            body.webhook_secret = Some(secret.into());
+            body.webhook_secret = Some(value.into());
             let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
-            assert_eq!(response.status(), want, "{secret:?}");
+            assert_eq!(response.status(), want, "{value:?}");
             if want == StatusCode::BAD_REQUEST {
                 let json = json_body(response).await;
                 let error = json["error"].as_str().unwrap();
                 assert!(error.contains("whitespace"), "{json}");
-                assert!(
-                    !error.contains(secret.trim()),
-                    "the secret is shown: {json}"
-                );
+                assert!(!error.contains(value.trim()), "the secret is shown: {json}");
                 assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
             }
         }
