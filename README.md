@@ -1219,9 +1219,9 @@ manual platform selection needed:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/latest/download/knot-server-installer.sh | sh
 ```
 
-For a specific version, use the release tag in the URL (e.g. `v0.28.3`):
+For a specific version, use the release tag in the URL (e.g. `v0.28.4`):
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.28.3/knot-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/raultov/knot-server/releases/download/v0.28.4/knot-server-installer.sh | sh
 ```
 
 ### Option B: Docker Compose (Pre-built Image)

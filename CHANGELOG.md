@@ -7,10 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
-## [Unreleased]
+## [0.28.4] - 2026-12-30
 
 ### Security
-- **The credentials of a repository URL were written to the log**, which `/api/logs` serves, and to `last_error` when its clone or fetch failed. A URL such as `https://<token>@host/repo.git` now has `***` there in their place. `GET /api/repos` still returns the URL as it was registered: do not put a token in it.
+- **The credentials of a repository URL were shown by the API**, which has no authentication, in the `url` of `GET /api/repos` and `GET /api/repos/{id}`, in `last_error` when a clone or a fetch failed, and in the log that `/api/logs` serves. A URL such as `https://<token>@host/repo.git` now has `***` there in their place, also in the errors an earlier version recorded. A client that finds a repository by such a URL has to use its `id`.
+
+  Revoke a token that was registered in a URL: earlier logs still have it, and so do `repos.json` and the checkout's `.git/config`.
 
 ### Chore
 - CodeQL leaves out the unit tests (`#[cfg(test)]`), whose made-up secrets it reported.
