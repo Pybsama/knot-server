@@ -369,8 +369,11 @@ pub struct RepoListResponse {
 
 impl RegisterRepoRequest {
     pub fn generate_id(&self) -> String {
+        // A repository at the root of its host is named after the host. The id
+        // is in every answer and log line, so not after a token (issue #122).
+        let url = crate::redact::strip_credentials(&self.url);
         // A directory typed with shell completion ends in a separator (issue #31).
-        let url = self.url.trim_end_matches(['/', '\\']);
+        let url = url.trim_end_matches(['/', '\\']);
         // A working tree's own repository (`/src/app/.git`) is named after the
         // working tree (issue #59).
         let url = url
@@ -654,6 +657,28 @@ mod tests {
         assert_eq!(generated_id("/srv/monorepo.git"), "monorepo");
         assert_eq!(generated_id("/srv/x.git/.git"), "x");
         assert_eq!(generated_id("/.git"), "", "a root's .git still has no id");
+    }
+
+    /// Issue #122: a URL without a path names its repository after the host,
+    /// never after the credentials before it.
+    #[test]
+    fn test_repo_id_generation_leaves_out_credentials() {
+        for (url, id) in [
+            ("http://FAKE@127.0.0.1:13924/.git", "127.0.0.1-13924"),
+            ("http://someone:FAKE@host/", "host"),
+            ("https://FAKE@host", "host"),
+            ("https://someone:FA@KE@host/.git/", "host"),
+            ("http:///FAKE@host/", "host"),
+            ("ssh://git:FAKE@host/", "host"),
+            ("https://someone:FAKE@host/o/r.git", "r"),
+            // What is not a credential stays.
+            ("ssh://git@host/", "git-host"),
+            ("https://host/o/r@v1.git", "r-v1"),
+            ("/src/a@b", "a-b"),
+        ] {
+            assert_eq!(generated_id(url), id, "{url}");
+        }
+        assert_eq!(generated_id("http://FAKE@/.git"), "", "no host, no id");
     }
 
     #[test]

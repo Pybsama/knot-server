@@ -721,6 +721,21 @@ mod tests {
         assert!(!all.to_string().contains("s3cret"));
     }
 
+    /// Issue #122: the token of a URL without a path was the repository's id.
+    #[tokio::test]
+    async fn test_url_credentials_are_in_no_answer() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(dir.path()).await;
+        let body = request("http://FAKE@127.0.0.1:1/.git", None);
+        let response = register_repo_handler(State(state.clone()), JsonBody(body)).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(json_body(response).await["id"], "127.0.0.1-1");
+
+        let all = json_body(list_repos_handler(State(state.clone())).await).await;
+        assert_eq!(all["repositories"][0]["url"], "http://***@127.0.0.1:1/.git");
+        assert!(!all.to_string().contains("FAKE"), "{all}");
+    }
+
     /// A URL git would read as an option is rejected before anything is
     /// stored or enqueued.
     #[tokio::test]
