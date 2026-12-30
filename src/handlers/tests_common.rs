@@ -942,6 +942,36 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// Issue #123: an unknown direction was taken for `both`. A valid one gets
+    /// past the check, to the database that the test state does not have.
+    #[tokio::test]
+    async fn test_graph_invalid_direction_returns_400() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_tempdir(&dir).await;
+        let app = build_test_app(state);
+        let body = serde_json::json!({"url": "git@github.com:org/repo.git"});
+        post_repo(app.clone(), &body).await;
+
+        for (route, direction, want) in [
+            ("graph?entity=x", "sideways", StatusCode::BAD_REQUEST),
+            ("graph/expand?entity=x", "sideways", StatusCode::BAD_REQUEST),
+            ("graph?kinds=classes", "sideways", StatusCode::BAD_REQUEST),
+            (
+                "graph?entity=x",
+                "Outgoing",
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let uri = format!("/api/repos/repo/{route}&direction={direction}");
+            let (status, error) = get_error(app.clone(), &uri).await;
+            assert_eq!(status, want, "{uri}: {error}");
+            assert_eq!(
+                error.contains("Invalid direction"),
+                want == StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
     // ── Cross-repo handlers: /api/search + /api/callers ─────────────
     // The test state has `embedder: None` and unreachable DBs, so a *valid*
     // request deterministically reaches the 500 branch — which pins the

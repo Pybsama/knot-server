@@ -1,4 +1,6 @@
 use crate::handlers::models::*;
+use crate::handlers::repo_graph::{RepoDirection, parse_repo_direction};
+use knot::models::SubgraphDirection;
 
 /// Parse the `kinds` query parameter into a flat list of entity kind strings.
 ///
@@ -47,13 +49,14 @@ pub fn includes_other(kinds: &str) -> bool {
     kinds.split(',').any(|c| c.trim() == "other")
 }
 
-/// Parses a string direction into `knot::models::SubgraphDirection`.
-pub fn parse_direction(direction: &str) -> knot::models::SubgraphDirection {
-    match direction {
-        "incoming" => knot::models::SubgraphDirection::Incoming,
-        "outgoing" => knot::models::SubgraphDirection::Outgoing,
-        _ => knot::models::SubgraphDirection::Both,
-    }
+/// Parses a direction as `/graph/repos` does: in any letter case, and with an
+/// error for an unknown one (issue #123).
+pub fn parse_direction(direction: &str) -> Result<SubgraphDirection, String> {
+    parse_repo_direction(direction).map(|direction| match direction {
+        RepoDirection::Incoming => SubgraphDirection::Incoming,
+        RepoDirection::Outgoing => SubgraphDirection::Outgoing,
+        RepoDirection::Both => SubgraphDirection::Both,
+    })
 }
 
 /// Parses a comma-separated relationships string into a list of valid relationship strings.
@@ -110,6 +113,22 @@ mod tests {
         assert!(
             err.contains("OVERRIDES"),
             "error should advertise the valid type"
+        );
+    }
+
+    #[test]
+    fn parse_direction_ignores_case_and_rejects_unknown_ones() {
+        for (given, want) in [
+            ("incoming", SubgraphDirection::Incoming),
+            ("Outgoing", SubgraphDirection::Outgoing),
+            ("BOTH", SubgraphDirection::Both),
+        ] {
+            assert_eq!(parse_direction(given), Ok(want));
+        }
+        let err = parse_direction("sideways").unwrap_err();
+        assert!(
+            err.contains("'sideways'") && err.contains("incoming"),
+            "{err}"
         );
     }
 

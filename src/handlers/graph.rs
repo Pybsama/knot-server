@@ -61,6 +61,12 @@ pub async fn graph_handler(
             Ok((StatusCode::OK, Json(response)).into_response())
         }
         None => {
+            // The overview has no direction, but a wrong one is an error here too.
+            if let Some(direction) = params.direction.as_deref() {
+                parse_direction(direction)
+                    .map_err(|msg| error_response(StatusCode::BAD_REQUEST, msg))?;
+            }
+
             let rels_str = params
                 .relationships
                 .as_deref()
@@ -311,7 +317,8 @@ async fn fetch_subgraph(
     req: SubgraphRequest<'_>,
 ) -> Result<knot::models::SubgraphResult, HandlerError> {
     let depth = req.depth.unwrap_or(2).clamp(1, 5);
-    let direction = parse_direction(req.direction.unwrap_or("both"));
+    let direction = parse_direction(req.direction.unwrap_or("both"))
+        .map_err(|msg| error_response(StatusCode::BAD_REQUEST, msg))?;
     let relationships =
         parse_relationships(req.relationships.unwrap_or(DEFAULT_RELATIONSHIPS_SUBGRAPH))
             .map_err(|msg| error_response(StatusCode::BAD_REQUEST, msg))?;
