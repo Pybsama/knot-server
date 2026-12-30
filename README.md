@@ -7,8 +7,8 @@
 
 See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
-> ⚠️ **Upgrading to v0.28.3 (knot 1.39.1) — dependencies between repositories, and Python calls.**
-> - Upgrade every node of a cluster first: one still on 0.28.2 writes the old dependencies and calls.
+> ⚠️ **Upgrading to v0.28.5 (knot 1.39.2) — dependencies between repositories, Spring and JAX-RS routes, and tokens in ids.**
+> - Upgrade every node of a cluster first: one still on 0.28.4 writes the old dependencies and routes.
 >   Then clean-sync the outdated repositories, on a node running with
 >   `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. A plain sync gives the fixes only to the files it indexes
 >   again.
@@ -20,22 +20,29 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   ```
 > - One that the plan gives as `skipped` for another `reason` than being up to date is still
 >   outdated: if others depend on it, register it again before you start. Once the run has ended, look
->   at the `failed` and `blocked` ones.
+>   at the `failed` and `blocked` ones, and at `possible_follow_ups_error`.
 > - The run cannot order a consumer and a library that only this version links. Once it has ended,
 >   `possible_follow_ups` lists the consumers it rebuilt first, which may miss calls into that
 >   library: clean-sync each of them (`POST /api/repos/:id/sync?clean=true`). The same bulk request
 >   again skips them, as already rebuilt.
-> - No example picks the ids this time: `extensions` shows which repositories hold Python (`py`), not
->   what a manifest says. To rebuild less, choose by hand those holding Python, and those with a
->   `pom.xml` without a `groupId` or a `version` of its own, `package =` or `workspace = true` in a
->   `Cargo.toml`, an `npm:` alias in a `package.json`, or commented-out code in a `build.gradle` or a
->   `Jenkinsfile`.
-> - Dependencies and callers that were wrong go away: a dependency on the repository called like an
->   alias, or in a comment, and the calls that `@router.delete(...)` made to a function called
->   `delete`.
-> - A registration whose body does not parse answers `400`, no longer `415` or `422`, and every
->   refusal is JSON (`{"error": "<reason>"}`).
-> - While a node of a cluster is still on 0.28.2, `/progress` can be `idle` for a run that has ended.
+> - To rebuild less, choose the ids by hand: `extensions` tells languages, not what a file says. Those
+>   to rebuild have one of these:
+>   - in a `pom.xml`, `${project.groupId}` or another property in a dependency or a plugin, or a
+>     plugin without a `groupId`;
+>   - in a `build.gradle`, a task that sets a `group` or a `version`;
+>   - `[target.….dependencies]` in a `Cargo.toml`, or `optionalDependencies` in a `package.json`;
+>   - in a `.csproj` or a `Directory.Packages.props`, a `<Version>` nested in a package;
+>   - in Java or Kotlin, a comment or a `$` in a mapping annotation, or a route built from a constant
+>     of a Kotlin file.
+>
+>   One that skipped the rebuild of v0.28.3 or of an earlier version still needs it: the notes of those
+>   are in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md).
+> - Names change: the endpoint `/<metadata>` is now `/$metadata`, and the dependency
+>   `checkstyle:${checkstyle.version}` is `checkstyle:12.3.1`. A property that only a parent POM
+>   declares stays as it is written.
+> - A repository registered with a token in a URL without a path, such as `https://<token>@host/`, has
+>   the token in its id, and keeps it: delete it, register it again and revoke the token.
+> - `/graph` and `/graph/expand` answer `400` to an unknown `direction`, which they took for `both`.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -119,7 +126,7 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   ```
   | Field | Required | Description |
   |-------|----------|-------------|
-  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path), and the one before it when the last is `.git` (`/src/app/.git` is `app`). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
+  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path), and the one before it when the last is `.git` (`/src/app/.git` is `app`). For a URL without a path it is the host, without any credentials (`http://host:8080/` is `host-8080`). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
   | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. When the remote replaces one with the other, the next sync follows it. A local working tree is mirrored as it is on disk, whatever its branch: there `branch` only filters webhook pushes (see below). |
   | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. A value that is empty, or starts or ends with whitespace, is rejected with `400`: omit the field to register without webhooks. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
@@ -459,7 +466,7 @@ Caveats:
   | `entity` | String | *optional* | Name or FQN of the root entity. If omitted, returns a repository overview (including nested declarations like inner classes, C# nested records/enums). |
   | `depth` | u32 | `2` | Traversal depth (1–5). No effect on the overview. |
   | `relationships` | CSV | `CALLS,EXTENDS,IMPLEMENTS` without `entity` (overview); `CALLS,REFERENCES,CONTAINS` with one | Edge types to follow. |
-  | `direction` | String | `both` | `outgoing`, `incoming`, or `both` |
+  | `direction` | String | `both` | `outgoing`, `incoming`, or `both`, in any letter case; anything else answers `400`. No effect on the overview. |
   | `kinds` | CSV | `classes,interfaces` | Entity categories to include: `classes`, `interfaces`, `functions`, `endpoints` (HTTP endpoints, `http_endpoint`, and HTTP client calls, `http_client_call`), `other` (turns the kind filter off). Use `relationships=ROUTES_TO&kinds=endpoints,functions` for the endpoint → handler map, and `relationships=HTTP_CALLS,ROUTES_TO&kinds=endpoints,functions` to follow HTTP client calls to the handlers they reach. |
 
 - **`GET /api/repos/:id/graph/repos`**: Query repository-level dependency graph (DEPENDS_ON relations). Returns nodes and edges in JSON format for repository-level cross-dependency tracking.
@@ -467,7 +474,7 @@ Caveats:
   | Parameter | Type | Default | Description |
   |-----------|------|---------|-------------|
   | `depth` | u32 | `3` | Traversal depth (1–5) |
-  | `direction` | String | `both` | `outgoing`, `incoming`, or `both` |
+  | `direction` | String | `both` | `outgoing`, `incoming`, or `both`, in any letter case; anything else answers `400` |
 
   Each neighbour's `relation` is `dependency` (the root depends on it) or `dependent` (it depends on the root), whatever the `direction`.
 
@@ -760,7 +767,7 @@ The endpoint also appears in Swagger UI (`/docs` → **MCP**) with a ready-to-ru
 | Symptom | Meaning |
 |---------|---------|
 | `GET /mcp` → `405` + `Allow: POST, DELETE` | **Correct.** A stateless server opens no SSE stream, so there is nothing to attach to. Compliant clients tolerate this. |
-| `406 Not Acceptable` | The `Accept` header excludes `application/json` (and `*/*` / `type/*`). Use a JSON-capable client or set `Accept: application/json`. |
+| `406 Not Acceptable` | The `Accept` header is missing or excludes `application/json` (and `*/*` / `type/*`). Use a JSON-capable client or set `Accept: application/json`. |
 | `413 Payload Too Large` | The body is larger than 2 MiB. |
 | `415 Unsupported Media Type` | `Content-Type` is not `application/json`. |
 | `403 Forbidden` | The request's `Origin` is neither a loopback origin nor listed in `KNOT_SERVER_MCP_ALLOWED_ORIGINS`. Only browser pages send `Origin`, Swagger UI's "Try it out" included: to use it on `/mcp` through another address than `localhost`, list that address's origin (e.g. `http://knot.internal:3000`). |

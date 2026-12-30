@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [Unreleased]
+
+### Security
+- **The token of a repository URL could be part of the repository's id** ([#122](https://github.com/raultov/knot-server/issues/122)), which every route, log line and metric shows without authentication. A repository at the root of its host, registered as `https://<token>@host/`, got the id `<token>-host`: it is `host` now. The API and the logs also hide the credentials of a URL with three slashes, `http:///<token>@host/repo.git`, which git reads as if it had two.
+
+  A repository that has such an id keeps it: delete it, register it again and revoke the token.
+
+### Changed
+- **knot 1.39.2**, from 1.39.1 ([#125](https://github.com/raultov/knot-server/issues/125); [release notes](https://github.com/raultov/knot/releases/tag/v1.39.2)):
+  - More consumers are linked to their libraries: through `${project.groupId}` and the other properties of a `pom.xml` (knot#270), the `[target.'cfg(unix)'.dependencies]` of a `Cargo.toml` (knot#276) and the `optionalDependencies` of a `package.json` (knot#277). The `group` or the `version` that a Gradle task sets is no longer the project's (knot#273).
+  - A Maven plugin without a `groupId` is indexed, as one of `org.apache.maven.plugins` (knot#271), and the `<Version>` nested in a `<PackageReference>` is the package's, not the project's (knot#278).
+  - Spring and JAX-RS: a comment in a mapping annotation neither hides the endpoint nor enters its path (knot#272), `/$metadata` is no longer `/<metadata>` (knot#275), and a Java route built from a constant of a Kotlin file has its value, and follows that file (knot#274).
+
+  Upgrade every node, then clean-sync the outdated repositories, as the upgrade note in the README tells.
+
+### Fixed
+- **`GET /api/repos/{id}/graph` and `/graph/expand` took an unknown `direction` for `both`** ([#123](https://github.com/raultov/knot-server/issues/123)), and so one with capitals, such as `Outgoing`. They read it in any letter case, as `/graph/repos` does, and answer `400` to anything else.
+- **`/mcp` answered `406` to a client that sends `Accept` in several lines** ([#124](https://github.com/raultov/knot-server/issues/124)) when `application/json` was not in the first one.
+
+### Docs
+- The README keeps the newest upgrade note only, and no longer says that knot-server and knot are in beta. The earlier notes are in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md).
+
+### Tests
+- E2e: lifecycle Test BG covers the token of a URL, BI the routes and BJ the NuGet versions of knot 1.39.2, and index updates Test BH its dependencies. Test G27 covers `direction`, and M5 an `Accept` in two lines.
+
 ## [0.28.4] - 2026-12-30
 
 ### Security
@@ -27,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A Maven project that leaves its `groupId` to its `<parent>` is linked to its consumers (knot#261). A renamed dependency is linked to the package it is on, not to the repository called like its alias, in `Cargo.toml` (knot#264) and in `package.json` (knot#265), and nothing is read from a comment of a `build.gradle` or a `Jenkinsfile` (knot#263). A dependency with `workspace = true` has the version of its workspace.
   - Python: `@router.delete("/items")` is no longer a call to the `delete` of its file (knot#267). Calls on the `as` name of a `with` (knot#262) and on what a method annotated `-> Self` returns (knot#268) have their caller, a function keeps what it imports to itself (knot#269), and reading an attribute of a function is no reference to a method of a class.
 
-  Upgrade every node, then clean-sync the outdated repositories, as the upgrade note in the README tells.
+  Upgrade every node, then clean-sync the outdated repositories, as the upgrade note in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md) tells.
 - **A registration whose body does not parse answers `400`** ([#118](https://github.com/raultov/knot-server/issues/118)), no longer `415` or `422`, which `openapi.json` did not declare.
 
 ### Fixed
