@@ -15,10 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A repository that has such an id keeps it: delete it, register it again and revoke the token.
 
 ### Changed
-- **knot 1.39.2**, from 1.39.1 ([#125](https://github.com/raultov/knot-server/issues/125); [release notes](https://github.com/raultov/knot/releases/tag/v1.39.2)):
+- **knot 1.39.3**, from 1.39.1 ([#125](https://github.com/raultov/knot-server/issues/125); release notes of [1.39.2](https://github.com/raultov/knot/releases/tag/v1.39.2) and [1.39.3](https://github.com/raultov/knot/releases/tag/v1.39.3)):
   - More consumers are linked to their libraries: through `${project.groupId}` and the other properties of a `pom.xml` (knot#270), the `[target.'cfg(unix)'.dependencies]` of a `Cargo.toml` (knot#276) and the `optionalDependencies` of a `package.json` (knot#277). The `group` or the `version` that a Gradle task sets is no longer the project's (knot#273).
-  - A Maven plugin without a `groupId` is indexed, as one of `org.apache.maven.plugins` (knot#271), and the `<Version>` nested in a `<PackageReference>` is the package's, not the project's (knot#278).
-  - Spring and JAX-RS: a comment in a mapping annotation neither hides the endpoint nor enters its path (knot#272), `/$metadata` is no longer `/<metadata>` (knot#275), and a Java route built from a constant of a Kotlin file has its value, and follows that file (knot#274).
+  - A Maven plugin without a `groupId` is indexed, as one of `org.apache.maven.plugins` (knot#271), and the `<Version>` nested in a `<PackageReference>` is the package's, not the project's (knot#278). A `VersionOverride` comes before the central version of the package (knot#280).
+  - Spring and JAX-RS: a comment in a mapping annotation neither hides the endpoint nor enters its path (knot#272), and `/$metadata` is no longer `/<metadata>` (knot#275).
+  - A constant in a route or in an HTTP client is that of the type naming it: `Api.BASE` is not the `BASE` of its own file (knot#279), and each controller of a file has its own (knot#283). Those of a Kotlin file (knot#274) and of a type nested in another file, `ApiPaths.Items.ALL` (knot#284), are found, and the route follows that file. A few constants, each twice the one before, no longer fill the memory of the server.
 
   Upgrade every node, then clean-sync the outdated repositories, as the upgrade note in the README tells.
 
@@ -30,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The README keeps the newest upgrade note only, and no longer says that knot-server and knot are in beta. The earlier notes are in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md).
 
 ### Tests
-- E2e: lifecycle Test BG covers the token of a URL, BI the routes and BJ the NuGet versions of knot 1.39.2, and index updates Test BH its dependencies. Test G27 covers `direction`, and M5 an `Accept` in two lines.
+- E2e: lifecycle Test BG covers the token of a URL, Tests BI and BK the routes of knot 1.39.2 and 1.39.3, and BJ their NuGet versions; index updates Test BH covers the dependencies. Test G27 covers `direction`, and M5 an `Accept` in two lines.
 
 ## [0.28.4] - 2026-12-30
 

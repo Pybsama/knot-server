@@ -7,7 +7,7 @@
 
 See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
-> ⚠️ **Upgrading to v0.28.5 (knot 1.39.2) — dependencies between repositories, Spring and JAX-RS routes, and tokens in ids.**
+> ⚠️ **Upgrading to v0.28.5 (knot 1.39.3) — dependencies between repositories, Spring and JAX-RS routes, and tokens in ids.**
 > - Upgrade every node of a cluster first: one still on 0.28.4 writes the old dependencies and routes.
 >   Then clean-sync the outdated repositories, on a node running with
 >   `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. A plain sync gives the fixes only to the files it indexes
@@ -31,9 +31,10 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >     plugin without a `groupId`;
 >   - in a `build.gradle`, a task that sets a `group` or a `version`;
 >   - `[target.….dependencies]` in a `Cargo.toml`, or `optionalDependencies` in a `package.json`;
->   - in a `.csproj` or a `Directory.Packages.props`, a `<Version>` nested in a package;
->   - in Java or Kotlin, a comment or a `$` in a mapping annotation, or a route built from a constant
->     of a Kotlin file.
+>   - in a `.csproj` or a `Directory.Packages.props`, a `<Version>` nested in a package, or a
+>     `VersionOverride`;
+>   - in Java or Kotlin, a comment or a `$` in a mapping annotation, or a route or an HTTP client built
+>     from a constant.
 >
 >   One that skipped the rebuild of v0.28.3 or of an earlier version still needs it: the notes of those
 >   are in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md).
