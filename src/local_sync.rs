@@ -74,13 +74,14 @@ impl Ignores {
     }
 
     /// Whether `path` is ignored: the nearest `.gitignore` with a pattern
-    /// matching it, or one of its parents below that file, decides.
+    /// matching the entry decides. The walk already checked each parent
+    /// before descending. A negation for a directory applies only to it.
     fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
         for gitignore in self.layers.iter().rev() {
             let Ok(relative) = path.strip_prefix(gitignore.path()) else {
                 continue;
             };
-            match gitignore.matched_path_or_any_parents(relative, is_dir) {
+            match gitignore.matched(relative, is_dir) {
                 Match::None => continue,
                 matched => return matched.is_ignore(),
             }
@@ -1859,6 +1860,36 @@ mod tests {
 
         assert!(!dst.path().join("a.gen.py").exists());
         assert!(dst.path().join("keep/b.gen.py").exists());
+    }
+
+    #[test]
+    fn test_sync_gitignore_directory_negation_does_not_unignore_files() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let source = src.path().to_str().unwrap();
+        let mirror = dst.path().to_str().unwrap();
+        fs::create_dir_all(src.path().join("tools/local")).unwrap();
+        fs::write(
+            src.path().join("tools/.gitignore"),
+            "!local/\n!local/keep.gen.py\n",
+        )
+        .unwrap();
+        fs::write(src.path().join("tools/local/a.gen.py"), "a = 1\n").unwrap();
+        fs::write(src.path().join("tools/local/keep.gen.py"), "b = 2\n").unwrap();
+        sync_local_working_tree(source, mirror).unwrap();
+        assert!(dst.path().join("tools/local/a.gen.py").exists());
+
+        // Re-include the directory, but only the explicitly named generated file.
+        fs::write(src.path().join(".gitignore"), "local/\n*.gen.py\n").unwrap();
+        fs::write(src.path().join("tools/local/new.gen.py"), "c = 3\n").unwrap();
+        sync_local_working_tree(source, mirror).unwrap();
+        assert!(!dst.path().join("tools/local/a.gen.py").exists());
+        assert!(!dst.path().join("tools/local/new.gen.py").exists());
+        assert!(dst.path().join("tools/local/keep.gen.py").exists());
+
+        let before = source_fingerprint(source, mirror).unwrap();
+        fs::write(src.path().join("tools/local/a.gen.py"), "a = 4\n").unwrap();
+        assert_eq!(source_fingerprint(source, mirror).unwrap(), before);
     }
 
     #[test]
