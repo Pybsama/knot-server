@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
+use same_file::Handle;
 
 pub struct FileLock {
     file: File,
@@ -40,22 +41,32 @@ pub fn repo_lock_path(workspace_dir: &Path, repo_id: &str) -> PathBuf {
         .join(format!("{repo_id}.lock"))
 }
 
+/// The lock on `lock_path`, or an error when another holder has it.
 pub fn acquire_file_lock(lock_path: &Path) -> anyhow::Result<FileLock> {
-    if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = File::create(lock_path)?;
-    file.try_lock_exclusive()?;
-    Ok(FileLock::new(file))
+    try_file_lock(lock_path)?
+        .ok_or_else(|| anyhow::anyhow!("{} is locked by another holder", lock_path.display()))
 }
 
-/// [`acquire_file_lock`], or `None` when another holder has the lock.
+/// [`acquire_file_lock`], or `None` when another holder has the lock, or has
+/// just removed its file.
 pub fn try_file_lock(lock_path: &Path) -> anyhow::Result<Option<FileLock>> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let file = File::create(lock_path)?;
-    Ok(try_lock(&file)?.then(|| FileLock::new(file)))
+    let locked = try_lock(&file)? && is_file_at(&file, lock_path)?;
+    Ok(locked.then(|| FileLock::new(file)))
+}
+
+/// Whether `file` is the one at `lock_path`. A DELETE removes the lock file
+/// while it holds the lock: a file opened before that and locked after it
+/// keeps nobody out, since the next one to lock creates another (issue #130).
+fn is_file_at(file: &File, lock_path: &Path) -> std::io::Result<bool> {
+    match Handle::from_path(lock_path) {
+        Ok(current) => Ok(current == Handle::from_file(file.try_clone()?)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Longest pause between two attempts of [`acquire_file_lock_waiting`].
@@ -254,6 +265,40 @@ mod tests {
         }
         let lock2 = acquire_file_lock(&lock_path);
         assert!(lock2.is_ok());
+    }
+
+    /// Issue #130: whoever holds the lock may remove its file. Of those that
+    /// opened it before, none gets a lock that the next one does not see.
+    #[test]
+    fn test_a_lock_file_can_be_removed_while_others_try_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("alpha.lock");
+        let holders = AtomicUsize::new(0);
+        let hold_and_remove = || {
+            for _ in 0..500 {
+                let Some(_lock) = try_file_lock(&lock_path).unwrap() else {
+                    continue;
+                };
+                assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0);
+                std::thread::yield_now();
+                holders.fetch_sub(1, Ordering::SeqCst);
+                // From here on, another may lock the file that replaces it.
+                fs::remove_file(&lock_path).unwrap();
+            }
+        };
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(hold_and_remove);
+            }
+        });
+
+        let opened = File::create(&lock_path).unwrap();
+        assert!(is_file_at(&opened, &lock_path).unwrap());
+        fs::remove_file(&lock_path).unwrap();
+        assert!(!is_file_at(&opened, &lock_path).unwrap(), "removed");
+        let _held = acquire_file_lock(&lock_path).unwrap();
+        assert!(!is_file_at(&opened, &lock_path).unwrap(), "replaced");
     }
 
     #[test]
