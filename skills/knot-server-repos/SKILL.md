@@ -55,7 +55,8 @@ curl -fsS -X POST "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
   URL fails with `could not read Username`, because the server has no HTTPS credentials.
 - **Local paths** are mirrored without git, so uncommitted changes are indexed. With
   Docker, the path must exist inside the container (see `KNOT_LOCAL_REPOS_DIR`). A
-  path that does not exist returns `400`.
+  path that does not exist returns `400`. In a `file://` URL, `%20` is a space
+  (knot-server 0.28.6).
 - **The mirror follows whatever branch the working tree has checked out.** To index
   one branch of a local repository instead, register its `.git` path with that
   `branch`: it is cloned like a bare repository, so only that branch's commits are
@@ -206,6 +207,7 @@ Read `last_error` first. Common causes:
 | `branch 'X' not found` | Re-register with the right `branch`. |
 | `is unreachable` / `gave no answer within 30s` | Network, DNS, a wrong URL or a host that never replies. A previously indexed repo keeps its index. |
 | `cannot read the checkout` | The workspace's storage failed, or the checkout is damaged. A previously indexed repo keeps its index. Sync again, and if that fails too, re-register the repository to clone it again. |
+| `cannot lock` | The server cannot write `<workspace>/.locks/` (permissions, storage), or the name of the lock file is too long: then delete the repository and register it from a directory with a shorter name. |
 | `local source path ... does not exist` | The local path was moved or is not mounted in the container. |
 | an embedding model / dimension mismatch | The index was built with another model; see the `knot-server-ops` skill. |
 

@@ -7,8 +7,8 @@
 
 See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
-> ⚠️ **Upgrading to v0.28.5 (knot 1.39.3) — dependencies between repositories, Spring and JAX-RS routes, and tokens in ids.**
-> - Upgrade every node of a cluster first: one still on 0.28.4 writes the old dependencies and routes.
+> ⚠️ **Upgrading to v0.28.6 (knot 1.40.0) — classes that several modules declare, C#, and constants in Java and Kotlin routes.**
+> - Upgrade every node of a cluster first: one still on 0.28.5 writes the old edges and routes.
 >   Then clean-sync the outdated repositories, on a node running with
 >   `KNOT_SERVER_ALLOW_CLEAN_SYNC=true`. A plain sync gives the fixes only to the files it indexes
 >   again.
@@ -20,30 +20,23 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 >   ```
 > - One that the plan gives as `skipped` for another `reason` than being up to date is still
 >   outdated: if others depend on it, register it again before you start. Once the run has ended, look
->   at the `failed` and `blocked` ones, and at `possible_follow_ups_error`.
-> - The run cannot order a consumer and a library that only this version links. Once it has ended,
->   `possible_follow_ups` lists the consumers it rebuilt first, which may miss calls into that
->   library: clean-sync each of them (`POST /api/repos/:id/sync?clean=true`). The same bulk request
->   again skips them, as already rebuilt.
-> - To rebuild less, choose the ids by hand: `extensions` tells languages, not what a file says. Those
->   to rebuild have one of these:
->   - in a `pom.xml`, `${project.groupId}` or another property in a dependency or a plugin, or a
->     plugin without a `groupId`;
->   - in a `build.gradle`, a task that sets a `group` or a `version`;
->   - `[target.….dependencies]` in a `Cargo.toml`, or `optionalDependencies` in a `package.json`;
->   - in a `.csproj` or a `Directory.Packages.props`, a `<Version>` nested in a package, or a
->     `VersionOverride`;
->   - in Java or Kotlin, a comment or a `$` in a mapping annotation, or a route or an HTTP client built
->     from a constant.
+>   at the `failed` and `blocked` ones.
+> - To rebuild less, choose the ids by hand:
+>   - every repository with C#: [`extensions`](#clean-sync-every-outdated-repository) in the plan
+>     tells which have it;
+>   - one with several modules in Java, Kotlin or Groovy, if two of them declare a class of the same
+>     package and name. In the usual layout, this lists them:
+>     `git ls-files '*.java' '*.kt' '*.groovy' | sed -n 's,.*src/[^/]*/[^/]*/,,p' | sort | uniq -d`;
+>   - one in Java or Kotlin whose routes or HTTP clients are built from constants
+>     (`@GetMapping(Paths.ITEMS)`).
 >
->   One that skipped the rebuild of v0.28.3 or of an earlier version still needs it: the notes of those
->   are in the [README of v0.28.4](https://github.com/raultov/knot-server/blob/v0.28.4/README.md).
-> - Names change: the endpoint `/<metadata>` is now `/$metadata`, and the dependency
->   `checkstyle:${checkstyle.version}` is `checkstyle:12.3.1`. A property that only a parent POM
->   declares stays as it is written.
-> - A repository registered with a token in a URL without a path, such as `https://<token>@host/`, has
->   the token in its id, and keeps it: delete it, register it again and revoke the token.
-> - `/graph` and `/graph/expand` answer `400` to an unknown `direction`, which they took for `both`.
+>   One that skipped the rebuild of v0.28.5 or of an earlier version still needs it: the note of
+>   v0.28.5 is in its [README](https://github.com/raultov/knot-server/blob/v0.28.5/README.md), which
+>   links to the earlier ones.
+> - Some callers go, and that is right: they were calls to the class of the same name in another
+>   module.
+> - `file:///srv/my%20app` now names `/srv/my app`. If the name of a directory has the `%20` itself,
+>   register it again by its path.
 
 With `knot-server`, you can register Git repositories via a REST API, trigger automatic codebase indexing through webhooks (GitHub, GitLab, Bitbucket), and query the vector (Qdrant) and graph (Neo4j) databases—all while coordinating work safely across multiple server instances via NFS/EFS workspace locks.
 
@@ -127,7 +120,7 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   ```
   | Field | Required | Description |
   |-------|----------|-------------|
-  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path), and the one before it when the last is `.git` (`/src/app/.git` is `app`). For a URL without a path it is the host, without any credentials (`http://host:8080/` is `host-8080`). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
+  | `url` | Yes | Git repository URL (HTTPS, SSH, or local path). The repository id is derived from it (`knot` here): the last path component, ignoring a trailing `/` (or `\` in a Windows path), and the one before it when the last is `.git` (`/src/app/.git` is `app`). For a URL without a path it is the host, without any credentials (`http://host:8080/` is `host-8080`). The id names the repository's directory in the workspace, so a URL whose id is `.` or `..` (ending in `/.` or `/..`), ends in `.`, has more than 245 bytes (the names of its files in the workspace are longer), or is the name of one of the server's own workspace entries (`.locks`, `progress`, `fastembed_cache`, `repos.json`, `repos.json.lock`, `repos.json.tmp`, in any letter case, or with a letter macOS or Windows may read as one of theirs, such as `ſ` for `s`) is rejected with `400`. |
   | `branch` | No | Branch to clone (defaults to `"main"`). A tag works too, as with `git clone --branch`: each sync follows the tag, even when it is moved. A name that is both a branch and a tag tracks the branch. When the remote replaces one with the other, the next sync follows it. A local working tree is mirrored as it is on disk, whatever its branch: there `branch` only filters webhook pushes (see below). |
   | `webhook_secret` | No | Shared secret for validating webhook signatures (HMAC-SHA256 or token). **Required to use the `/api/webhook` endpoint.** Never returned by the API. A value that is empty, or starts or ends with whitespace, is rejected with `400`: omit the field to register without webhooks. |
   | `auth_type` | No | `"ssh"` or `"https"`. Inferred from the URL when omitted: `https` for `https://` / `http://`, `ssh` for `git@host:path` / `ssh://`. git picks the transport from the URL, so an explicit value that contradicts it is rejected with `400` (e.g. `ssh` with an `https://` URL). Local paths and `file://` skip the check. |
@@ -147,7 +140,9 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   > actively developing. A regular `git fetch` only transfers committed objects, so
   > it would miss in-flight edits. See the `Indexing local repositories` section
   > below for the recommended Docker setup. A bare repository (path or `file://`)
-  > has no working tree, so it is cloned and fetched like a remote one.
+  > has no working tree, so it is cloned and fetched like a remote one. In a
+  > `file://` URL, and only there, percent escapes are read as git does:
+  > `file:///srv/my%20app` is `/srv/my app`.
   >
   > The mirror holds whatever the working tree has checked out: `branch` plays no
   > part in what is mirrored (it only filters webhook pushes), so switching the
@@ -177,7 +172,9 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   > Keep local sources out of the workspace altogether: its other directories
   > belong to other repositories, whose jobs wipe and rewrite them. A source that
   > holds the workspace (`KNOT_WORKSPACE_DIR` inside the source) is mirrored
-  > without it.
+  > without it. The `.gitignore` files of a git repository that holds the
+  > workspace leave nothing out of the mirrors: each has an empty `.git` there,
+  > which sets it apart.
   >
   > **Ignored artifact directories:** The local sync never copies the following
   > build / dependency / IDE directories (matched by base name anywhere in the
@@ -198,7 +195,8 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
    >
    > `.gitignore` files apply as git reads them: a pattern with a slash in a
    > nested `.gitignore` (`/generated/`, `config/local.py`) is anchored to that
-   > file's directory. An entry whose type changes in the source (a directory
+   > file's directory, and one that un-ignores a directory (`!local/`) does not
+   > un-ignore the files in it. An entry whose type changes in the source (a directory
    > replaced by a file, or the reverse) takes its new type in the mirror, and
    > a file replaced by a symlink leaves it, since symlinks are not mirrored.
 - **`GET /api/repos`**: List all registered repositories, along with their current status (`pending`, `queued`, `cloning`, `pulling`, `indexing`, `indexed`, `error`) and last indexed timestamp.
@@ -209,7 +207,7 @@ Repositories measured (as indexed): `spring-ai` 3 071 files / 37 014 entities (c
   - `resync_pending`: a sync was requested while a job was running, and runs once it ends;
   - `clean_pending`: a [clean sync](#-clean-sync) was requested and has not completed yet. It stays `true` after a failed clean pass, which the next job retries.
   - `last_full_rebuild_knot_version`: the knot version that last rebuilt the repository's index from scratch, by a clean sync or by the clone (or local mirror) of a registration, e.g. `"1.28.0"`. It is `null` when unknown: no rebuild has completed since knot-server recorded it, or one has begun deleting the index and has not completed (it is running, failed or was interrupted). A rebuild that fails before deleting anything, such as a fetch of a deleted branch, keeps it. Use it to track which repositories still need the clean sync an upgrade note asks for. It records where the index came from, not that it is current: a later sync, or a node on another version, may have indexed files since, and a rebuild the server needs for reasons of its own is not reflected. A node on 0.16.1 or earlier drops the field when it rewrites the registry, so rely on it only once every node runs a version that has it.
-- **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). While Neo4j or Qdrant does not answer, it answers `503` and deletes nothing: repeat it once they do. If one fails halfway, it answers `503` too and the repository stays registered, in `error`, for the DELETE to be repeated. When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when a store is down at that moment, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
+- **`DELETE /api/repos/:id`**: Remove a repository from the registry and delete its index (Neo4j, Qdrant) and its local workspace. (No request body required). While Neo4j or Qdrant does not answer, it answers `503` and deletes nothing: repeat it once they do. If one fails halfway, it answers `503` too and the repository stays registered, in `error`, for the DELETE to be repeated. If the repository is registered again while its DELETE runs, the new job waits, `queued`, for the DELETE to end. When a job of the repository is running, on this node or another, it cannot be stopped: the node running it removes what the job wrote, its lock file included, once the job ends. Until then the job may write entities again, which queries skip since the repository is no longer registered. What the job wrote stays behind when its node stops before the job ends, when a store is down at that moment, when that node runs 0.17.0 or earlier, or when the repository is registered again under the same id before the job ends: the new registration's clone then replaces the index, unless the old job's completion marks the new entry `indexed` first. Wait for the job to end before registering a deleted repository again.
 
 ### 🔄 Indexing & Webhooks
 - **`POST /api/repos/:id/sync`**: Manually trigger an asynchronous sync and re-indexing job for a repository. (No request body required). A sync requested while a job is running is never dropped: the status keeps showing the running job (`cloning` / `pulling` / `indexing`), `resync_pending` becomes `true`, and one extra sync runs when the job ends (several requests collapse into one). A sync requested while one is already queued is covered by it; when that one is in another node's queue, which may be gone with its node, a job is queued on this node too, and the first to start runs. A remote repository whose checkout is missing, incomplete (a clone cut short) or a clone of another URL than the registered one is cloned again, after the same check of the source as a registration's: if it fails, the index and the checkout are kept. A checkout that cannot be read for any other reason ends the job in `error`, as a failed fetch does; if that lasts, register the repository again. A sync leaves in a checkout the files of its commit and no others, such as those that a job cut short left behind. With `?clean=true`, the job rebuilds the index from every file of the existing checkout: see [Clean sync](#-clean-sync).
@@ -546,7 +544,7 @@ The spec is auto-generated at compile time via [`utoipa`](https://crates.io/crat
   Each line: `{ "seq": 42, "timestamp": "2026-11-28T10:15:30.123Z", "level": "INFO", "target": "knot_server::worker", "service": "worker", "repo_id": "my-repo", "message": "..." }` (`repo_id` comes from the event or its innermost span that records one, and is omitted when there is none; other event fields are appended to `message` as `key=value`). `seq` restarts from 1 when the server restarts.
 
   > **Security:** logs include repository URLs (with `***` for any credentials in them), local paths and git error output, and `/api/logs*` has no authentication, like the rest of the API. Do not expose them publicly; keep the API on an internal network or behind an authenticating reverse proxy.
-- **Distributed Locking**: File-based locking (`<workspace>/.locks/<repo_id>.lock`) allows multiple `knot-server` instances to share a single NFS/EFS workspace, ensuring only one instance indexes a given repository at a time. Lock files live outside the repository directories, so wiping a repository's local dir (fresh clone, failure cleanup) never lets a second node acquire a lock that is still held.
+- **Distributed Locking**: File-based locking (`<workspace>/.locks/<repo_id>.lock`) allows multiple `knot-server` instances to share a single NFS/EFS workspace, ensuring only one instance indexes a given repository at a time. Lock files live outside the repository directories, so wiping a repository's local dir (fresh clone, failure cleanup) never lets a second node acquire a lock that is still held. Do not run `knot-indexer` on a checkout of the workspace: it does not take this lock. The job of that repository waits for it to end, `indexing`, and those behind it wait too, but the job has already changed the files by then.
 - **Background Scheduler**: Automatically detects and cleans up stale locks, and periodically re-indexes repositories that haven't been synced recently. With the change check on, it also syncs, within minutes, only the repositories whose source changed. The [vector check](#-indexing--webhooks) syncs, at startup and on every poll, those whose vectors are gone from Qdrant.
 
 ### 🛠️ Development & Quality Gates
@@ -1830,8 +1828,10 @@ nobody holds the lock of, and every node re-enqueues a repository left in `cloni
 `pulling` / `indexing` with no lock holder (see `KNOT_SERVER_STUCK_CHECK_INTERVAL_SECS`).
 A job that finds its repository's lock held by another node or process goes back to
 `queued` and runs once the lock is released; so does a queued repository whose lock is
-held when a node starts. A node binds its port before touching the registry, so an
-instance started by mistake on a port that is already in use exits without claiming any job.
+held when a node starts. A lock that cannot be taken for another reason, such as a `.locks/`
+the server may not write to, ends the job in `error`. A node binds its port before touching
+the registry, so an instance started by mistake on a port that is already in use exits
+without claiming any job.
 
 Each node keeps its own job queue, in memory. A repository that was `queued` on a node
 that died stays so until a node starts, or until any node is asked for it again: a sync, a
