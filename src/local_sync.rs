@@ -95,17 +95,42 @@ impl Ignores {
 /// `file://` URL or a plain path), or `None` for a remote URL (`scheme://…`
 /// or scp-like `[user@]host:path`). Whether the path exists is not checked,
 /// so a local source that has been deleted is still recognized as local.
+/// Only a `file://` URL has percent escapes: git, which clones a bare
+/// repository by its URL, decodes them too (issue #129).
 ///
 /// The CodeQL model in `.github/codeql/extensions` names this function and
 /// [`mirror_source`]: renaming either brings code scanning alerts back.
-pub fn local_source_path(url: &str) -> Option<&Path> {
+pub fn local_source_path(url: &str) -> Option<PathBuf> {
     if let Some(path) = url.strip_prefix("file://") {
-        return Some(Path::new(path));
+        return Some(percent_decode(path).into());
     }
     if url.contains("://") || is_scp_like(url) {
         return None;
     }
-    Some(Path::new(url))
+    Some(url.into())
+}
+
+/// `text` with its percent escapes decoded as git does: `%00`, and a `%`
+/// without two hexadecimal digits after it, stay as they are.
+fn percent_decode(text: &str) -> String {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let mut byte = [0];
+        let is_escape = *first == b'%'
+            && tail
+                .get(..2)
+                .is_some_and(|digits| hex::decode_to_slice(digits, &mut byte).is_ok())
+            && byte != [0];
+        if is_escape {
+            decoded.push(byte[0]);
+            rest = &tail[2..];
+        } else {
+            decoded.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Git's rule for the scp-like syntax: a colon before the first slash,
@@ -145,7 +170,7 @@ pub fn is_local_path(url: &str) -> bool {
     // working tree would mirror the git metadata into the destination and
     // leave the indexer with 0 source files. Bare repos must be cloned
     // like any other remote.
-    if is_bare_git_repo(p) {
+    if is_bare_git_repo(&p) {
         return false;
     }
     true
@@ -164,7 +189,7 @@ pub fn is_working_tree_switch(old: &str, new: &str) -> bool {
     let (Some(old), Some(new)) = (local_source_path(old), local_source_path(new)) else {
         return false;
     };
-    is_own_git_dir(old, new) || is_own_git_dir(new, old)
+    is_own_git_dir(&old, &new) || is_own_git_dir(&new, &old)
 }
 
 /// Whether the URLs `a` and `b` name the same source: the same URL, or the
@@ -174,7 +199,7 @@ pub fn is_same_source(a: &str, b: &str) -> bool {
     a == b
         || local_source_path(a)
             .zip(local_source_path(b))
-            .is_some_and(|(a, b)| fs::canonicalize(a).is_ok_and(|a| is_same_dir(&a, b)))
+            .is_some_and(|(a, b)| fs::canonicalize(a).is_ok_and(|a| is_same_dir(&a, &b)))
 }
 
 /// Whether `git` is the `.git` of the working tree `tree`.
@@ -771,6 +796,7 @@ mod tests {
         let same = |other: &str| is_same_source(&url(&repo), other);
         assert!(same(&url(&repo)));
         assert!(same(&format!("file://{}", repo.display())));
+        assert!(same(&format!("file://{}/%78.git", dir.path().display())));
         assert!(same(&url(&dir.path().join("y.git/../x.git"))));
         assert!(!same(&url(&dir.path().join("y.git"))));
         assert!(!same("https://host/x.git"));
@@ -876,13 +902,18 @@ mod tests {
         for (url, path) in [
             ("/nonexistent/path/xyz", "/nonexistent/path/xyz"),
             ("file:///srv/repos/app.git", "/srv/repos/app.git"),
+            ("file:///srv/my%20app/%C3%B1.git", "/srv/my app/ñ.git"),
+            ("file:///srv/100%25", "/srv/100%"),
+            ("file:///srv/a%2520b", "/srv/a%20b"),
+            ("file:///srv/%zz%2%00%", "/srv/%zz%2%00%"),
+            ("/srv/my%20app", "/srv/my%20app"),
             ("./relative/repo", "./relative/repo"),
             ("repo", "repo"),
             ("C:\\repos\\app", "C:\\repos\\app"),
             ("C:/repos/app", "C:/repos/app"),
             ("/srv/a:b/repo", "/srv/a:b/repo"),
         ] {
-            assert_eq!(local_source_path(url), Some(Path::new(path)), "{url}");
+            assert_eq!(local_source_path(url), Some(path.into()), "{url}");
         }
     }
 

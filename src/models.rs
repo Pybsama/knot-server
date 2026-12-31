@@ -369,9 +369,15 @@ pub struct RepoListResponse {
 
 impl RegisterRepoRequest {
     pub fn generate_id(&self) -> String {
-        // A repository at the root of its host is named after the host. The id
-        // is in every answer and log line, so not after a token (issue #122).
-        let url = crate::redact::strip_credentials(&self.url);
+        let is_local = crate::local_sync::local_source_path(&self.url).is_some();
+        let url = if is_local {
+            // Without the percent escapes of a `file://` URL (issue #129).
+            crate::local_sync::mirror_source(&self.url)
+        } else {
+            // A repository at the root of its host is named after the host. The
+            // id is in every answer and log line, so not after a token (issue #122).
+            crate::redact::strip_credentials(&self.url)
+        };
         // A directory typed with shell completion ends in a separator (issue #31).
         let url = url.trim_end_matches(['/', '\\']);
         // A working tree's own repository (`/src/app/.git`) is named after the
@@ -380,7 +386,7 @@ impl RegisterRepoRequest {
             .strip_suffix(".git")
             .filter(|parent| parent.ends_with(['/', '\\']))
             .map_or(url, |parent| parent.trim_end_matches(['/', '\\']));
-        let raw_name: &str = if crate::local_sync::local_source_path(url).is_some() {
+        let raw_name: &str = if is_local {
             // Windows paths too (`C:\src\app`): their drive colon is not scp-like.
             url.rsplit(['/', '\\']).next().unwrap_or(url)
         } else if url.contains("://") {
@@ -526,7 +532,7 @@ pub fn validate_repo_dir(workspace_dir: &str, entry: &RepoEntry) -> Result<(), S
 /// hold the local source `url` names, if it names one (issue #37).
 pub fn check_source_outside(url: &str, dir: &Path) -> Result<(), String> {
     crate::local_sync::local_source_path(url).map_or(Ok(()), |source| {
-        crate::local_sync::check_source_location(source, dir)
+        crate::local_sync::check_source_location(&source, dir)
     })
 }
 
@@ -675,6 +681,23 @@ mod tests {
         assert_eq!(generated_id("/srv/monorepo.git"), "monorepo");
         assert_eq!(generated_id("/srv/x.git/.git"), "x");
         assert_eq!(generated_id("/.git"), "", "a root's .git still has no id");
+    }
+
+    /// Issue #129: a `file://` URL with percent escapes names the repository
+    /// as the plain path of its directory does.
+    #[test]
+    fn test_repo_id_generation_decodes_file_urls() {
+        for (url, id) in [
+            ("file:///srv/my%20app.git", "my-app"),
+            ("/srv/my app.git", "my-app"),
+            ("file:///srv/app/%2Egit", "app"),
+            ("file:///srv/app/%2e%2e", ".."),
+            ("file:///srv/a%2Fb%2f", "b"),
+            ("/srv/my%20app", "my-20app"),
+            ("https://host/o/my%20app", "my-20app"),
+        ] {
+            assert_eq!(generated_id(url), id, "{url}");
+        }
     }
 
     /// Issue #122: a URL without a path names its repository after the host,

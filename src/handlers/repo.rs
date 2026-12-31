@@ -559,6 +559,24 @@ mod tests {
         }
     }
 
+    /// Issue #129: a `file://` URL names the directory git reads.
+    #[tokio::test]
+    async fn test_register_decodes_the_path_of_a_file_url() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(&dir.path().join("ws")).await;
+        std::fs::create_dir(dir.path().join("my app")).unwrap();
+        for (name, status) in [
+            ("my%20app", StatusCode::ACCEPTED),
+            ("my%2520app", StatusCode::BAD_REQUEST),
+        ] {
+            let url = format!("file://{}/{name}", dir.path().display());
+            let response =
+                register_repo_handler(State(state.clone()), JsonBody(request(&url, None))).await;
+            assert_eq!(response.status(), status, "{url}");
+        }
+        assert!(state.registry.get("my-app").is_some());
+    }
+
     #[tokio::test]
     async fn test_register_missing_local_path_is_rejected_without_touching_entry() {
         let dir = TempDir::new().unwrap();

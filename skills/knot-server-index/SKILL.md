@@ -29,11 +29,13 @@ If `status` is `degraded`, Neo4j or Qdrant does not answer (`neo4j_error` /
 REPO_PATH="$(pwd)"
 curl -fsS "${KNOT_SERVER_URL:-http://localhost:3000}/api/repos" \
   | jq -r --arg path "$REPO_PATH" '.repositories[]
-      | select((.url | sub("^file://"; "") | sub("/+$"; "")) == $path) | "\(.id) \(.status)"'
+      | select((.url | sub("/+$"; "")) | . == $path or . == "file://" + $path
+          or . == "file://" + ($path | split("/") | map(@uri) | join("/")))
+      | "\(.id) \(.status)"'
 ```
 
 The server keeps the URL as it was sent, so the directory may be registered as
-`file://<path>` or with a `/` at the end.
+`file://<path>`, with percent escapes or without, or with a `/` at the end.
 
 - No output: not registered, go to step 3.
 - One line: note the id (`REPO_ID`) and go to step 4, whatever the status.
