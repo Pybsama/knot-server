@@ -445,8 +445,9 @@ pub enum TrackedKind {
 /// has only the tag. `None` without a checkout (a local source's mirror, or a
 /// clone not made yet or being wiped), or when it has neither ref.
 pub fn tracked_kind(clone: &Path, name: &str) -> Option<TrackedKind> {
-    // Without its own `.git`, git would read a repository holding `clone`.
-    if !clone.join(".git").exists() {
+    // Without a repository of its own there, git would read one holding
+    // `clone`. The `.git` a mirror may have is empty (issue #128).
+    if !clone.join(".git").join("HEAD").exists() {
         return None;
     }
     if has_ref(clone, &format!("refs/remotes/origin/{name}")) {
@@ -778,6 +779,8 @@ mod tests {
         fs::create_dir_all(&no_checkout).unwrap();
         repo.local_path = no_checkout.to_string_lossy().into_owned();
         assert_eq!(tracked_kind_of(&repo).await, None);
+        fs::create_dir(no_checkout.join(".git")).unwrap();
+        assert_eq!(tracked_kind_of(&repo).await, None, "set apart (#128)");
         repo.branch = "gone".into();
         repo.local_path = branch_clone.to_string_lossy().into_owned();
         assert_eq!(tracked_kind_of(&repo).await, None, "neither ref");
