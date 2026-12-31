@@ -3,6 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use same_file::Handle;
@@ -74,8 +75,9 @@ impl Ignores {
     }
 
     /// Whether `path` is ignored: the nearest `.gitignore` with a pattern
-    /// matching the entry decides. The walk already checked each parent
-    /// before descending. A negation for a directory applies only to it.
+    /// matching it decides. The directories it is in are not matched: nothing
+    /// in an ignored one is looked at, and a pattern that un-ignores one says
+    /// nothing of its files (issue #131).
     fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
         for gitignore in self.layers.iter().rev() {
             let Ok(relative) = path.strip_prefix(gitignore.path()) else {
@@ -94,17 +96,42 @@ impl Ignores {
 /// `file://` URL or a plain path), or `None` for a remote URL (`scheme://…`
 /// or scp-like `[user@]host:path`). Whether the path exists is not checked,
 /// so a local source that has been deleted is still recognized as local.
+/// Only a `file://` URL has percent escapes: git, which clones a bare
+/// repository by its URL, decodes them too (issue #129).
 ///
 /// The CodeQL model in `.github/codeql/extensions` names this function and
 /// [`mirror_source`]: renaming either brings code scanning alerts back.
-pub fn local_source_path(url: &str) -> Option<&Path> {
+pub fn local_source_path(url: &str) -> Option<PathBuf> {
     if let Some(path) = url.strip_prefix("file://") {
-        return Some(Path::new(path));
+        return Some(percent_decode(path).into());
     }
     if url.contains("://") || is_scp_like(url) {
         return None;
     }
-    Some(Path::new(url))
+    Some(url.into())
+}
+
+/// `text` with its percent escapes decoded as git does: `%00`, and a `%`
+/// without two hexadecimal digits after it, stay as they are.
+fn percent_decode(text: &str) -> String {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let mut byte = [0];
+        let is_escape = *first == b'%'
+            && tail
+                .get(..2)
+                .is_some_and(|digits| hex::decode_to_slice(digits, &mut byte).is_ok())
+            && byte != [0];
+        if is_escape {
+            decoded.push(byte[0]);
+            rest = &tail[2..];
+        } else {
+            decoded.push(*first);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Git's rule for the scp-like syntax: a colon before the first slash,
@@ -144,7 +171,7 @@ pub fn is_local_path(url: &str) -> bool {
     // working tree would mirror the git metadata into the destination and
     // leave the indexer with 0 source files. Bare repos must be cloned
     // like any other remote.
-    if is_bare_git_repo(p) {
+    if is_bare_git_repo(&p) {
         return false;
     }
     true
@@ -163,7 +190,7 @@ pub fn is_working_tree_switch(old: &str, new: &str) -> bool {
     let (Some(old), Some(new)) = (local_source_path(old), local_source_path(new)) else {
         return false;
     };
-    is_own_git_dir(old, new) || is_own_git_dir(new, old)
+    is_own_git_dir(&old, &new) || is_own_git_dir(&new, &old)
 }
 
 /// Whether the URLs `a` and `b` name the same source: the same URL, or the
@@ -173,7 +200,7 @@ pub fn is_same_source(a: &str, b: &str) -> bool {
     a == b
         || local_source_path(a)
             .zip(local_source_path(b))
-            .is_some_and(|(a, b)| fs::canonicalize(a).is_ok_and(|a| is_same_dir(&a, b)))
+            .is_some_and(|(a, b)| fs::canonicalize(a).is_ok_and(|a| is_same_dir(&a, &b)))
 }
 
 /// Whether `git` is the `.git` of the working tree `tree`.
@@ -280,7 +307,24 @@ pub fn sync_local_working_tree(src: &str, dst: &str) -> anyhow::Result<()> {
     let ignores = Ignores::root(&src_path);
     copy_tree(&src_path, &dst_path, &tree, &ignores)?;
     prune_tree(&src_path, &dst_path, &tree, &ignores)?;
+    set_apart(&dst_path)
+}
 
+/// Keep the indexer from taking the mirror `dst` for a part of a repository
+/// that holds the workspace, and leaving out what the `.gitignore` files of
+/// that one ignore (issue #128): an empty `.git` makes the mirror a work tree
+/// of its own, as a clone is. It is no repository for git, and the prune of
+/// each sync removes it.
+///
+/// Without a repository above, the indexer reads no ignore file from outside
+/// the mirror. A `.git` would have it read the `.ignore` files there.
+fn set_apart(dst: &Path) -> anyhow::Result<()> {
+    let mirror = fs::canonicalize(dst)?;
+    let is_repository = |dir: &Path| dir.join(".git").exists() || dir.join(".jj").exists();
+    if mirror.ancestors().skip(1).any(is_repository) {
+        let marker = mirror.join(".git");
+        fs::create_dir_all(&marker).with_context(|| format!("creating {}", marker.display()))?;
+    }
     Ok(())
 }
 
@@ -770,6 +814,7 @@ mod tests {
         let same = |other: &str| is_same_source(&url(&repo), other);
         assert!(same(&url(&repo)));
         assert!(same(&format!("file://{}", repo.display())));
+        assert!(same(&format!("file://{}/%78.git", dir.path().display())));
         assert!(same(&url(&dir.path().join("y.git/../x.git"))));
         assert!(!same(&url(&dir.path().join("y.git"))));
         assert!(!same("https://host/x.git"));
@@ -875,13 +920,18 @@ mod tests {
         for (url, path) in [
             ("/nonexistent/path/xyz", "/nonexistent/path/xyz"),
             ("file:///srv/repos/app.git", "/srv/repos/app.git"),
+            ("file:///srv/my%20app/%C3%B1.git", "/srv/my app/ñ.git"),
+            ("file:///srv/100%25", "/srv/100%"),
+            ("file:///srv/a%2520b", "/srv/a%20b"),
+            ("file:///srv/%zz%2%00%", "/srv/%zz%2%00%"),
+            ("/srv/my%20app", "/srv/my%20app"),
             ("./relative/repo", "./relative/repo"),
             ("repo", "repo"),
             ("C:\\repos\\app", "C:\\repos\\app"),
             ("C:/repos/app", "C:/repos/app"),
             ("/srv/a:b/repo", "/srv/a:b/repo"),
         ] {
-            assert_eq!(local_source_path(url), Some(Path::new(path)), "{url}");
+            assert_eq!(local_source_path(url), Some(path.into()), "{url}");
         }
     }
 
@@ -1860,6 +1910,78 @@ mod tests {
 
         assert!(!dst.path().join("a.gen.py").exists());
         assert!(dst.path().join("keep/b.gen.py").exists());
+    }
+
+    /// Issue #131: for git, a nested `.gitignore` that un-ignores a directory
+    /// says nothing of the files in it, which those above still ignore. The
+    /// copy, the prune and the fingerprint agree on it.
+    #[test]
+    fn test_sync_gitignore_unignored_directory_keeps_the_rules_of_its_files() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let local = src.path().join("tools/local");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(src.path().join(".gitignore"), "secrets_*.py\n").unwrap();
+        fs::write(src.path().join("tools/.gitignore"), "!local/\n").unwrap();
+        fs::write(local.join("run.py"), "x = 1\n").unwrap();
+        fs::write(local.join("secrets_dev.py"), "x = 1\n").unwrap();
+        // A mirror an earlier version made holds the ignored file.
+        fs::create_dir_all(dst.path().join("tools/local")).unwrap();
+        fs::write(dst.path().join("tools/local/secrets_dev.py"), "").unwrap();
+        let (src_path, dst_path) = (src.path().to_str().unwrap(), dst.path().to_str().unwrap());
+
+        sync_local_working_tree(src_path, dst_path).unwrap();
+
+        assert!(dst.path().join("tools/local/run.py").exists());
+        assert!(!dst.path().join("tools/local/secrets_dev.py").exists());
+        let before = source_fingerprint(src_path, dst_path).unwrap();
+        fs::write(local.join("secrets_dev.py"), "x = 22\n").unwrap();
+        assert_eq!(source_fingerprint(src_path, dst_path).unwrap(), before);
+    }
+
+    /// The names of the files the indexer finds in the mirror `dst`.
+    fn indexable(dst: &Path) -> Vec<String> {
+        knot::pipeline::input::discover_files(dst.to_str().unwrap(), false)
+            .unwrap()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Issue #128: the `.gitignore` of a repository that holds the workspace
+    /// leaves no file of a mirror out of the index, and those of the source
+    /// still apply. Each sync keeps it so, and a workspace that no repository
+    /// holds gets a mirror without a `.git`.
+    #[test]
+    fn test_sync_sets_the_mirror_apart_from_a_repository_above() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("lib")).unwrap();
+        fs::write(src.join(".gitignore"), "lib/gen.py\n").unwrap();
+        for file in ["main.py", "lib/util.py", "lib/gen.py"] {
+            fs::write(src.join(file), "x = 1\n").unwrap();
+        }
+        let holder = dir.path().join("holder");
+        let dst = holder.join("ws").join("app");
+        fs::create_dir_all(&dst).unwrap();
+        let sync = || sync_local_working_tree(src.to_str().unwrap(), dst.to_str().unwrap());
+
+        sync().unwrap();
+        assert!(!dst.join(".git").exists(), "nothing to set it apart from");
+
+        fs::create_dir(holder.join(".git")).unwrap();
+        for ignored in ["lib/", "*"] {
+            fs::write(holder.join(".gitignore"), format!("{ignored}\n")).unwrap();
+            for _ in 0..2 {
+                sync().unwrap();
+                assert_eq!(indexable(&dst), ["util.py", "main.py"], "{ignored}");
+            }
+        }
+
+        fs::remove_dir(holder.join(".git")).unwrap();
+        sync().unwrap();
+        assert!(!dst.join(".git").exists());
+        assert_eq!(indexable(&dst), ["util.py", "main.py"]);
     }
 
     #[test]

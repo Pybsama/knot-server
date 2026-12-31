@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use crate::handlers::extract::{JsonBody, Path};
 use crate::handlers::models::*;
-use crate::models::{AppState, AuthType};
+use crate::jobs::JobOutcome;
+use crate::locking::FileLock;
+use crate::models::{AppState, AuthType, JobKind};
 use crate::models::{
     RegisterRepoRequest, RegisterRepoResponse, RepoEntry, RepoListResponse, RepoView,
 };
@@ -61,7 +63,7 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "A body that is not the JSON of a registration, or is not sent as `application/json`, an empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty, or starts or ends with whitespace", body = ErrorResponse),
+        (status = 400, description = "A body that is not the JSON of a registration, or is not sent as `application/json`, an empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, more than 245 bytes, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty, or starts or ends with whitespace", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. A re-registration that only swaps a local working tree for its own `.git`, or back, keeps the index: its Clone replaces the checkout and indexes only the files whose content differs, provided the repository was indexed, no clean sync is pending and its saved index state loads. Until that Clone succeeds, registering the same URL again keeps the index too. The response message indicates whether the call was a fresh registration or a re-registration."
@@ -229,9 +231,12 @@ fn validate_register_request(
     let id = body.generate_id();
     tracing::Span::current().record("repo_id", id.as_str());
     let local_path = crate::models::repo_local_path(workspace_dir, &id);
-    if let Err(reason) = crate::models::validate_repo_id(&id).and_then(|()| {
-        crate::models::check_source_outside(&body.url, std::path::Path::new(&local_path))
-    }) {
+    if let Err(reason) = crate::models::validate_repo_id(&id)
+        .and_then(|()| crate::models::check_repo_id_length(&id))
+        .and_then(|()| {
+            crate::models::check_source_outside(&body.url, std::path::Path::new(&local_path))
+        })
+    {
         return Err(HandlerError::from(error_response(
             StatusCode::BAD_REQUEST,
             // Not the URL itself: it may carry credentials.
@@ -255,6 +260,7 @@ fn validate_register_request(
     ),
     description = "Delete a repository and clean up its databases and local files. \
         While Neo4j or Qdrant does not answer, nothing is deleted and the answer is 503. \
+        If the repository is registered again meanwhile, its new job waits for this to end. \
         When a job of the repository is running, on this node or another, the node running \
         it removes what the job wrote once it ends.",
 )]
@@ -281,6 +287,9 @@ pub async fn delete_repo_handler(
 /// writes (issue #52). A DELETE whose data stays in a store must not answer
 /// `200`, nor leave nothing to repeat it on (issue #96): it does not start
 /// while a store is down, and puts the repository back if one fails since.
+/// It holds the repository's lock to the end, unless a running job has it: the
+/// job of a registration made meanwhile waits for it, or the deletes still to
+/// come would take what it writes (issue #130).
 async fn delete_repo(state: &Arc<AppState>, id: &str) -> Response {
     if state.registry.get(id).is_none() {
         return error_response(
@@ -294,10 +303,14 @@ async fn delete_repo(state: &Arc<AppState>, id: &str) -> Response {
             format!("{reason}: nothing of '{id}' was deleted, repeat the DELETE later"),
         );
     }
+    let lock = lock_for_delete(state, id).await;
     let removed = state.registry.lock().unwrap().remove(id);
     let entry = match removed {
         Ok(entry) => entry,
         Err(e) => {
+            if lock.is_some() {
+                remove_repo_lock_file(state, id, lock);
+            }
             let msg = e.to_string();
             let status = if msg.contains("not found") {
                 StatusCode::NOT_FOUND
@@ -310,7 +323,18 @@ async fn delete_repo(state: &Arc<AppState>, id: &str) -> Response {
     if !crate::cleanup::delete_repo_from_databases(state, id).await {
         return restore_undeleted(state, entry);
     }
-    finish_delete(state, &entry).await
+    finish_delete(state, &entry, lock).await
+}
+
+/// The lock of the repository `id`, for its DELETE. `None` when a running job
+/// has it, or it cannot be taken: the DELETE goes on without it.
+async fn lock_for_delete(state: &AppState, id: &str) -> Option<FileLock> {
+    let lock_path = crate::locking::repo_lock_path(std::path::Path::new(&state.workspace_dir), id);
+    let lock = crate::locking::try_file_lock_with_retry(&lock_path).await;
+    lock.unwrap_or_else(|e| {
+        tracing::warn!("Deleting '{id}' without its lock: {e:#}");
+        None
+    })
 }
 
 /// Put back a repository some data of which could not be deleted, and say so.
@@ -324,13 +348,16 @@ fn restore_undeleted(state: &AppState, entry: RepoEntry) -> Response {
             StatusCode::SERVICE_UNAVAILABLE,
             format!("'{id}' is still registered. {reason}"),
         ),
-        Ok(false) => error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "Part of the index of '{id}' could not be deleted, and it has been registered \
-                 again meanwhile: its new job replaces that index"
-            ),
-        ),
+        Ok(false) => {
+            clone_new_registration(state, &id);
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "Part of the index of '{id}' could not be deleted, and it has been registered \
+                     again meanwhile: its new job replaces that index"
+                ),
+            )
+        }
         Err(e) => {
             tracing::error!("Cannot register '{id}' again after its delete failed: {e:#}");
             error_response(
@@ -344,9 +371,29 @@ fn restore_undeleted(state: &AppState, entry: RepoEntry) -> Response {
     }
 }
 
+/// Request a `Clone` of the repository registered as `id` during a DELETE of
+/// it that did not hold its lock, if there is one: the DELETE may have taken
+/// part of what its first job wrote. A job still to run covers the request.
+fn clone_new_registration(state: &AppState, id: &str) {
+    if state.registry.get(id).is_none() {
+        return;
+    }
+    match crate::jobs::request_job(state, id, JobKind::Clone) {
+        JobOutcome::QueueFull | JobOutcome::Failed(_) => tracing::warn!(
+            "'{id}' was registered again during its DELETE and may lack part of its index: \
+             register it again"
+        ),
+        _ => tracing::info!("'{id}' was registered again during its DELETE: cloning it again"),
+    }
+}
+
 /// Remove what is left of a repository no longer registered, once the
-/// databases have nothing of it.
-async fn finish_delete(state: &Arc<AppState>, entry: &RepoEntry) -> Response {
+/// databases have nothing of it. `lock` is that of [`lock_for_delete`].
+async fn finish_delete(
+    state: &Arc<AppState>,
+    entry: &RepoEntry,
+    lock: Option<FileLock>,
+) -> Response {
     let id = &entry.id;
     crate::cleanup::cleanup_repo_artifacts(
         state,
@@ -360,7 +407,10 @@ async fn finish_delete(state: &Arc<AppState>, entry: &RepoEntry) -> Response {
     )
     .await;
     crate::repo_gauges::global().forget(id);
-    remove_repo_lock_file(state, id);
+    if lock.is_none() {
+        clone_new_registration(state, id);
+    }
+    remove_repo_lock_file(state, id, lock);
 
     tracing::info!("Deleted repository '{}'", id);
     (
@@ -375,13 +425,14 @@ async fn finish_delete(state: &Arc<AppState>, entry: &RepoEntry) -> Response {
 /// running job holds stays: unlinked, a re-registration's job would lock a
 /// new file at the same path while that job still writes. The job removes
 /// it, with what it wrote, once it ends (issue #52). The lock is taken
-/// before the unlink, so that no job can take it in between.
-fn remove_repo_lock_file(state: &AppState, id: &str) {
+/// before the unlink, unless the DELETE holds it already, as `lock`, so that
+/// no job can take it in between.
+fn remove_repo_lock_file(state: &AppState, id: &str, lock: Option<FileLock>) {
     let lock_path = crate::locking::repo_lock_path(std::path::Path::new(&state.workspace_dir), id);
     if !lock_path.exists() {
         return;
     }
-    let Ok(_held) = crate::locking::acquire_file_lock(&lock_path) else {
+    let Some(_held) = lock.or_else(|| crate::locking::acquire_file_lock(&lock_path).ok()) else {
         tracing::info!(
             "A job of '{}' holds its lock: the node running it removes what it writes once it ends",
             id
@@ -506,6 +557,24 @@ mod tests {
             registration: None,
             last_run: None,
         }
+    }
+
+    /// Issue #129: a `file://` URL names the directory git reads.
+    #[tokio::test]
+    async fn test_register_decodes_the_path_of_a_file_url() {
+        let dir = TempDir::new().unwrap();
+        let (state, _job_rx) = create_test_state_with_rx(&dir.path().join("ws")).await;
+        std::fs::create_dir(dir.path().join("my app")).unwrap();
+        for (name, status) in [
+            ("my%20app", StatusCode::ACCEPTED),
+            ("my%2520app", StatusCode::BAD_REQUEST),
+        ] {
+            let url = format!("file://{}/{name}", dir.path().display());
+            let response =
+                register_repo_handler(State(state.clone()), JsonBody(request(&url, None))).await;
+            assert_eq!(response.status(), status, "{url}");
+        }
+        assert!(state.registry.get("my-app").is_some());
     }
 
     #[tokio::test]
@@ -895,6 +964,12 @@ mod tests {
             let error = json["error"].as_str().unwrap();
             assert!(error.contains(&format!("ID '{id}'")), "{error}");
         }
+        // Issue #127: one too long for the names of its files.
+        let long = request(&format!("https://host/o/{}.git", "a".repeat(246)), None);
+        let response = register_repo_handler(State(state.clone()), JsonBody(long)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = json_body(response).await["error"].to_string();
+        assert!(error.contains("ID is too long"), "{error}");
         assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
         assert!(state.registry.lock().unwrap().list().is_empty());
     }
@@ -981,8 +1056,64 @@ mod tests {
 
     /// A delete once the databases have nothing of `id`: there are none here.
     async fn delete_with_clean_stores(state: &Arc<AppState>, id: &str) -> Response {
+        let lock = lock_for_delete(state, id).await;
         let entry = state.registry.lock().unwrap().remove(id).unwrap();
-        finish_delete(state, &entry).await
+        finish_delete(state, &entry, lock).await
+    }
+
+    /// Issue #130: a DELETE holds the repository's lock until all is gone, so
+    /// that the job of a new registration waits. When a running job has it,
+    /// the new registration is cloned again once the DELETE has ended.
+    #[tokio::test]
+    async fn test_a_registration_during_its_delete_keeps_its_index() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
+        let local_path = crate::models::repo_local_path(&state.workspace_dir, "again");
+        let entry = indexed_entry("again", "git@github.com:org/again.git", &local_path);
+        let lock_path = crate::locking::repo_lock_path(&workspace, "again");
+        let register = || {
+            let added = state.registry.lock().unwrap().add_or_replace(entry.clone());
+            added.unwrap();
+        };
+
+        let lock = lock_for_delete(&state, "again").await;
+        assert!(crate::locking::is_lock_held(&lock_path));
+        register();
+        finish_delete(&state, &entry, lock).await;
+        assert!(!lock_path.exists(), "its lock file is gone, and the lock");
+        assert!(job_rx.try_recv().is_err(), "its own job does the work");
+
+        let _running = crate::locking::acquire_file_lock(&lock_path).unwrap();
+        let lock = lock_for_delete(&state, "again").await;
+        assert!(lock.is_none(), "a running job has it");
+        finish_delete(&state, &entry, lock).await;
+        assert!(matches!(
+            job_rx.try_recv(),
+            Ok(crate::models::IndexJob::Clone { repo_id }) if repo_id == "again"
+        ));
+        assert!(lock_path.exists(), "the running job's lock file stays");
+    }
+
+    /// Issue #127: a repository an earlier version registered under an id too
+    /// long to lock can be deleted.
+    #[tokio::test]
+    async fn test_delete_of_an_id_that_cannot_be_locked() {
+        let dir = TempDir::new().unwrap();
+        let state = create_test_state(dir.path()).await;
+        let id = "a".repeat(251);
+        let local_path = crate::models::repo_local_path(&state.workspace_dir, &id);
+        let added = state.registry.lock().unwrap().add_or_replace(indexed_entry(
+            &id,
+            "/src/app",
+            &local_path,
+        ));
+        added.unwrap();
+        std::fs::create_dir(&local_path).unwrap();
+
+        let response = delete_with_clean_stores(&state, &id).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!std::path::Path::new(&local_path).exists());
     }
 
     /// Issue #96: while a store does not answer, a DELETE is refused, leaves

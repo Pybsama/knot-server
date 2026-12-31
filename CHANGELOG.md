@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
+## [0.28.6] - 2026-12-31
+
+### Changed
+- **knot 1.40.0**, from 1.39.3 ([#132](https://github.com/raultov/knot-server/issues/132); release notes of [1.39.4](https://github.com/raultov/knot/releases/tag/v1.39.4) and [1.40.0](https://github.com/raultov/knot/releases/tag/v1.40.0)):
+  - When several modules of a repository, or several C# projects, declare a class of the same package and name, a call, a superclass or a reference goes to the class of its own module, else to that of the nearest one (knot#289). All went to the first by path: the calls that `orders` makes to its own `Service` were listed under that of `billing`. A method that only the class of another module has gets no edge.
+  - C#: a `using` written inside a namespace is read from there, and a subclass of a `partial` class keeps its `OVERRIDES` when a sync indexes it alone.
+  - Spring and JAX-RS: a constant in a route or in an HTTP client may be built from those of a third file (knot#286), is that of its own module when several declare it (knot#287), and may hold a regular expression with a `<` (knot#288, knot#294).
+  - A name of more than 8 KB, such as a paragraph written as a Markdown heading, no longer ends the job in `error`. It is indexed under its beginning and a hash, and a warning in the log names the file (knot#291).
+  - The runs of knot on a directory wait for one another (knot#290). While a `knot-indexer` runs on a checkout of the workspace, the job of that repository stays `indexing` and those behind it `queued`. It is still no safe thing to do: the job writes the checkout, and reads its saved state, before it waits.
+
+  Upgrade every node, then clean-sync the outdated repositories, as the upgrade note in the README tells.
+
+### Fixed
+- **A repository whose id has more than 250 bytes stayed `queued` for ever** ([#127](https://github.com/raultov/knot-server/issues/127)), with nothing in the API to say why: the name of its lock file is too long to be created, which was taken for a lock that another node holds. A registration whose id has more than 245 bytes answers `400`, and a repository that is stuck so ends in `error` once the server starts: delete it. Any job that cannot take its lock, though nobody holds it, ends in `error` with the reason in `last_error`, such as a `.locks/` the server may not write to.
+- **A local source lost files from its index when the workspace is inside a git repository whose `.gitignore` matches them** ([#128](https://github.com/raultov/knot-server/issues/128)). A sync brings them back.
+- **A `file://` URL with percent escapes was refused** ([#129](https://github.com/raultov/knot-server/issues/129)): `file:///srv/my%20app` names the directory `/srv/my app` now, as it does for git. A directory whose own name has such an escape, `/srv/my%20app`, is registered by its path, or as `file:///srv/my%2520app`: one registered as `file:///srv/my%20app` has to be registered again.
+- **A repository registered again while its DELETE was running could end `indexed` without an index or a checkout** ([#130](https://github.com/raultov/knot-server/issues/130)), which the DELETE took from the new registration when it was the slower one. The new job waits for the DELETE to end.
+- **The mirror of a local source kept files that git ignores** ([#131](https://github.com/raultov/knot-server/issues/131)), when a nested `.gitignore` un-ignores the directory they are in (`!local/`). The next sync removes them.
+- The `knot-server-index` skill finds a directory registered by a `file://` URL with percent escapes.
+
+### Tests
+- E2e: lifecycle Test BL covers the ids and the locks of #127, BM the escapes, BO the constants and BP the long names of knot 1.39.4 and 1.40.0, and W a workspace inside a repository. Index updates Test BN covers a registration during a DELETE, BQ and BR the modules and the C# of knot 1.40.0, BS the wait for another run, and AI the un-ignored directory.
+
+### Chore
+- tokio 1.55.1, tracing 0.1.45 and rustix 1.1.7 ([#126](https://github.com/raultov/knot-server/pull/126)).
+
 ## [0.28.5] - 2026-12-30
 
 ### Security

@@ -89,7 +89,7 @@ pub async fn scheduler_loop(
 /// The job that resumes an interrupted repository: the `Clone` it was queued
 /// for or that was requested since (issue #82), otherwise an incremental
 /// `Pull` when a checkout exists, and a `Clone` when none does (the worker
-/// wipes and starts from scratch). A local source's mirror has no `.git`: the
+/// wipes and starts from scratch). A local source's mirror holds no clone: the
 /// mirror itself is its checkout (issue #69).
 pub(crate) fn recovery_job(repo: &RepoEntry) -> IndexJob {
     let repo_id = repo.id.clone();

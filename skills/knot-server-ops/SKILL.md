@@ -107,6 +107,9 @@ The server heals itself; check before intervening:
   an idle repository that file is harmless and left alone. Locks live in
   `<workspace>/.locks/<repo_id>.lock`; a lock still held by a running job is never
   removed, whatever its age. Do not delete lock files by hand while a node runs.
+- `Another run is indexing <path>: waiting for it to end` in the logs (knot-server
+  0.28.6): somebody runs `knot-indexer` on that checkout. The repository stays
+  `indexing`, and the queue behind it waits, until that run ends or is stopped.
 - Repositories not indexed for `KNOT_SERVER_MAX_INDEX_AGE_SECS` (default 24 h) are
   re-synced by the scheduler, whose first pass runs at startup. With
   `KNOT_SERVER_CHANGE_CHECK_INTERVAL_SECS` set (knot-server 0.19.0), an `indexed`
