@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
  
 ---
 
-## [Unreleased]
+## [0.28.6] - 2026-12-31
 
 ### Changed
 - **knot 1.40.0**, from 1.39.3 ([#132](https://github.com/raultov/knot-server/issues/132); release notes of [1.39.4](https://github.com/raultov/knot/releases/tag/v1.39.4) and [1.40.0](https://github.com/raultov/knot/releases/tag/v1.40.0)):
@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Tests
 - E2e: lifecycle Test BL covers the ids and the locks of #127, BM the escapes, BO the constants and BP the long names of knot 1.39.4 and 1.40.0, and W a workspace inside a repository. Index updates Test BN covers a registration during a DELETE, BQ and BR the modules and the C# of knot 1.40.0, BS the wait for another run, and AI the un-ignored directory.
+
+### Chore
+- tokio 1.55.1, tracing 0.1.45 and rustix 1.1.7 ([#126](https://github.com/raultov/knot-server/pull/126)).
 
 ## [0.28.5] - 2026-12-30
 
