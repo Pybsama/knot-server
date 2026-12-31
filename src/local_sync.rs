@@ -74,13 +74,15 @@ impl Ignores {
     }
 
     /// Whether `path` is ignored: the nearest `.gitignore` with a pattern
-    /// matching it, or one of its parents below that file, decides.
+    /// matching it decides. The directories it is in are not matched: nothing
+    /// in an ignored one is looked at, and a pattern that un-ignores one says
+    /// nothing of its files (issue #131).
     fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
         for gitignore in self.layers.iter().rev() {
             let Ok(relative) = path.strip_prefix(gitignore.path()) else {
                 continue;
             };
-            match gitignore.matched_path_or_any_parents(relative, is_dir) {
+            match gitignore.matched(relative, is_dir) {
                 Match::None => continue,
                 matched => return matched.is_ignore(),
             }
@@ -1859,6 +1861,33 @@ mod tests {
 
         assert!(!dst.path().join("a.gen.py").exists());
         assert!(dst.path().join("keep/b.gen.py").exists());
+    }
+
+    /// Issue #131: for git, a nested `.gitignore` that un-ignores a directory
+    /// says nothing of the files in it, which those above still ignore. The
+    /// copy, the prune and the fingerprint agree on it.
+    #[test]
+    fn test_sync_gitignore_unignored_directory_keeps_the_rules_of_its_files() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let local = src.path().join("tools/local");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(src.path().join(".gitignore"), "secrets_*.py\n").unwrap();
+        fs::write(src.path().join("tools/.gitignore"), "!local/\n").unwrap();
+        fs::write(local.join("run.py"), "x = 1\n").unwrap();
+        fs::write(local.join("secrets_dev.py"), "x = 1\n").unwrap();
+        // A mirror an earlier version made holds the ignored file.
+        fs::create_dir_all(dst.path().join("tools/local")).unwrap();
+        fs::write(dst.path().join("tools/local/secrets_dev.py"), "").unwrap();
+        let (src_path, dst_path) = (src.path().to_str().unwrap(), dst.path().to_str().unwrap());
+
+        sync_local_working_tree(src_path, dst_path).unwrap();
+
+        assert!(dst.path().join("tools/local/run.py").exists());
+        assert!(!dst.path().join("tools/local/secrets_dev.py").exists());
+        let before = source_fingerprint(src_path, dst_path).unwrap();
+        fs::write(local.join("secrets_dev.py"), "x = 22\n").unwrap();
+        assert_eq!(source_fingerprint(src_path, dst_path).unwrap(), before);
     }
 
     #[test]
