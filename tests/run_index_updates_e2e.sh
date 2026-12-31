@@ -27,6 +27,9 @@
 #  AD. On a sixth server ingesting one entity per batch, a repository deleted
 #      while its sync ingests: once the job ends, nothing of it is left in
 #      Neo4j, Qdrant or the workspace (#52).
+#  BN. On a server whose Neo4j takes its time to delete, a repository
+#      registered again while its DELETE runs waits queued for it to end, and
+#      is then indexed (#130).
 #  AF. A signed push to refs/tags/main on a repository cloned on the branch
 #      main, and to refs/heads/v1 on one cloned on the tag v1, answer 200 and
 #      enqueue nothing; a push to each one's tracked ref syncs it (#58).
@@ -40,7 +43,13 @@
 #  AI. A local source's mirror drops a deleted .knotes/ directory, leaves out
 #      what a nested .gitignore ignores through an anchored pattern, and
 #      follows a directory replaced by a file, a file replaced by a directory
-#      and a file replaced by a symlink; the index follows it (#64-#66).
+#      and a file replaced by a symlink; the index follows it (#64-#66). A
+#      file that the root .gitignore ignores stays out of it, also in a
+#      directory that a nested one un-ignores (#131).
+#  BS. While another process indexes the mirror of a local source, as a
+#      knot-indexer would, a sync of it waits, which the log says, a second
+#      repository stays queued and the server answers. Once it ends, both are
+#      indexed (knot 1.40.0, knot#290, #132).
 #  AL. Callers of a Java annotation (@CacheEvict) list the method it is
 #      written on, not an unannotated one, and the index is built by knot
 #      1.34.0 (knot#161, #70, #71).
@@ -78,6 +87,13 @@
 #      homonym in its own file (knot 1.39.0, knot#253, #112).
 #  BA. Two methods of a file with the same name keep their callers when a sync
 #      finds that they have changed places (knot 1.39.0, #112).
+#  BQ. When two modules declare a class of the same package and name, a call
+#      goes to that of its own module, also once a sync indexes one caller
+#      alone (knot 1.40.0, knot#289, #132).
+#  BR. A C# using inside a namespace is read from there, and the method of a
+#      subclass of a partial class still overrides that of the superclass,
+#      which another part than the first names, once a sync indexes the
+#      subclass alone (knot 1.40.0, #132).
 #  BE. In Python, a decorator read from an object is not a call to a function
 #      of that name, calls on the `as` name of a `with` and on what a method
 #      annotated Self returns have their caller, a function keeps its imports
@@ -431,6 +447,73 @@ else
 fi
 stop_side_server
 
+# ── Test BN: a repository registered again while its DELETE runs (#130) ──
+echo -e "\n${CYAN}Test BN: a repository registered again while its DELETE runs is indexed after it${NC}"
+RE_WS="$FIXTURE_DIR/ws-again"
+RE_PORT=$((SERVER_PORT + 21))
+RE_GATE="$SUITE_DIR/gate"
+mkdir -p "$RE_WS"
+ln -s /tmp/fastembed_cache_shared "$RE_WS/fastembed_cache"
+make_tree "$FIXTURE_DIR/again" again_fixture
+# Passes what RE_PORT receives on to Neo4j. The first query that deletes while
+# the gate exists waits until it is gone, and <gate>.held tells that it does.
+cat > "$SUITE_DIR/slow_neo4j.py" <<'PY'
+import os, socket, sys, threading, time
+
+port, neo4j, gate = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+holding = threading.Lock()
+
+
+def pump(source, target, to_neo4j):
+    try:
+        while data := source.recv(65536):
+            if to_neo4j and b"DELETE" in data and os.path.exists(gate) and holding.acquire(blocking=False):
+                open(gate + ".held", "w").close()
+                while os.path.exists(gate):
+                    time.sleep(0.05)
+            target.sendall(data)
+        target.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+
+
+listener = socket.create_server(("127.0.0.1", port))
+while True:
+    client = listener.accept()[0]
+    server = socket.create_connection(("localhost", neo4j))
+    threading.Thread(target=pump, args=(client, server, True), daemon=True).start()
+    threading.Thread(target=pump, args=(server, client, False), daemon=True).start()
+PY
+python3 "$SUITE_DIR/slow_neo4j.py" "$RE_PORT" "$KNOT_E2E_NEO4J_BOLT_PORT" "$RE_GATE" &
+PROXY_PID=$!
+if NEO4J_URI="bolt://127.0.0.1:$RE_PORT" start_side_server $((SERVER_PORT + 16)) "$FIXTURE_DIR" "$RE_WS" \
+    "$SUITE_DIR/side-again.log" && [ "$(register_repo "$FIXTURE_DIR/again")" = again ] && wait_indexed again; then
+    touch "$RE_GATE"
+    curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE_URL/api/repos/again" > "$SUITE_DIR/delete-code" &
+    DELETE_PID=$!
+    for _ in $(seq 1 100); do
+        [ -e "$RE_GATE.held" ] && break
+        sleep 0.1
+    done
+    expect "$(register_repo "$FIXTURE_DIR/again")" = again "the repository is registered again while its DELETE runs"
+    sleep 3 # enough to index one file
+    expect "$(repo_field again status)" = queued "its job waits for the DELETE to end"
+    rm "$RE_GATE"
+    wait "$DELETE_PID" || true
+    expect "$(cat "$SUITE_DIR/delete-code")" = 200 "the DELETE answers 200"
+    if wait_indexed again; then
+        pass "the new registration is indexed"
+    else
+        fail "the new registration is indexed"
+    fi
+    expect_in_stores again again_fixture 1 "with its function"
+    expect_kept "$RE_WS/again/a.py"
+else
+    fail "the repository behind the slow Neo4j is indexed"
+fi
+stop_side_server
+kill "$PROXY_PID" 2>/dev/null || true
+
 # ── Test AF: a push to a tag named like the tracked branch (#58) ──
 echo -e "\n${CYAN}Test AF: a push to the tag or branch the checkout does not track is ignored${NC}"
 mkdir -p "$FIXTURE_DIR/hookref-src"
@@ -572,11 +655,11 @@ else
     fail "the working tree switchsrc is indexed"
 fi
 
-# ── Test AI: a local mirror follows the source (#64, #65, #66) ──
+# ── Test AI: a local mirror follows the source (#64, #65, #66, #131) ──
 echo -e "\n${CYAN}Test AI: a local mirror drops deleted .knot* entries, honours a nested .gitignore and follows type changes${NC}"
 MI="$FIXTURE_DIR/mirrorsync"
 MI_WS="$WORKSPACE_DIR/mirrorsync"
-mkdir -p "$MI/.knotes" "$MI/legacy" "$MI/src" "$MI/shared" "$MI/services/api/generated" "$MI/services/api/config"
+mkdir -p "$MI/.knotes" "$MI/legacy" "$MI/src" "$MI/shared" "$MI/services/api/generated" "$MI/services/api/config" "$MI/tools/local"
 printf 'def mi_notes_fn():\n    return 1\n' > "$MI/.knotes/notes.py"
 printf 'def mi_legacy_fn():\n    return 1\n' > "$MI/legacy/old_mod.py"
 printf 'notes\n' > "$MI/helpers"
@@ -586,6 +669,10 @@ printf '/generated/\nconfig/local_settings.py\n' > "$MI/services/api/.gitignore"
 printf 'def mi_generated_fn():\n    return 1\n' > "$MI/services/api/generated/client.py"
 printf 'def mi_local_fn():\n    return 1\n' > "$MI/services/api/config/local_settings.py"
 printf 'def mi_settings_fn():\n    return 1\n' > "$MI/services/api/config/settings.py"
+printf 'local/\nsecrets_*.py\n' > "$MI/.gitignore"
+printf '!local/\n' > "$MI/tools/.gitignore"
+printf 'def mi_run_fn():\n    return 1\n' > "$MI/tools/local/run.py"
+printf 'def mi_secrets_fn():\n    return 1\n' > "$MI/tools/local/secrets_dev.py"
 # mi_counts: entities of mi_notes_fn, mi_legacy_fn, mi_config_fn and mi_helpers_fn.
 mi_counts() {
     local name out=""
@@ -601,7 +688,12 @@ if [ "$(register_repo "$MI")" = mirrorsync ] && wait_indexed mirrorsync; then
     else
         pass "the files a nested .gitignore ignores through an anchored pattern are not mirrored"
     fi
-    expect_kept "$MI_WS/services/api/config/settings.py"
+    expect_kept "$MI_WS/services/api/config/settings.py" "$MI_WS/tools/local/run.py"
+    if [ -e "$MI_WS/tools/local/secrets_dev.py" ]; then
+        fail "a file the root .gitignore ignores is not mirrored from a directory that a nested one un-ignores"
+    else
+        pass "a file the root .gitignore ignores is not mirrored from a directory that a nested one un-ignores"
+    fi
     rm -r "$MI/.knotes"
     rm -r "$MI/legacy" && printf 'notes\n' > "$MI/legacy"
     rm "$MI/helpers" && mkdir "$MI/helpers" && printf 'def mi_helpers_fn():\n    return 1\n' > "$MI/helpers/util.py"
@@ -620,6 +712,46 @@ if [ "$(register_repo "$MI")" = mirrorsync ] && wait_indexed mirrorsync; then
     fi
 else
     fail "the local repository mirrorsync is indexed"
+fi
+
+# ── Test BS: another process indexing the checkout (knot 1.40.0, knot#290, #132) ──
+echo -e "\n${CYAN}Test BS: a sync waits for the run of another process in the mirror, and holds up no request${NC}"
+make_tree "$FIXTURE_DIR/otherrun" otherrun_fixture
+make_tree "$FIXTURE_DIR/behindrun" behindrun_fixture
+if ! command -v flock >/dev/null; then
+    fail "flock(1) is installed (util-linux)"
+elif [ "$(register_repo "$FIXTURE_DIR/otherrun")" = otherrun ] && wait_indexed otherrun; then
+    BEFORE=$(repo_field otherrun last_indexed)
+    printf '\n\ndef otherrun_edit():\n    return 2\n' >> "$FIXTURE_DIR/otherrun/a.py"
+    # The lock of a knot-indexer run, held until the gate is gone.
+    RUN_GATE="$SUITE_DIR/other-run"
+    touch "$RUN_GATE"
+    flock "$WORKSPACE_DIR/otherrun/.knot/index.lock" \
+        sh -c 'touch "$1.held"; while [ -e "$1" ]; do sleep 0.1; done' sh "$RUN_GATE" &
+    HOLDER_PID=$!
+    for _ in $(seq 1 100); do
+        [ -e "$RUN_GATE.held" ] && break
+        sleep 0.1
+    done
+    expect "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/api/repos/otherrun/sync")" = 202 "the sync is accepted"
+    expect "$(register_repo "$FIXTURE_DIR/behindrun")" = behindrun "another repository is registered"
+    for _ in $(seq 1 40); do
+        grep -q 'Another run is indexing .*/otherrun: waiting for it to end' "$SERVER_LOG" && break
+        sleep 0.25
+    done
+    expect "$(grep -c 'Another run is indexing .*/otherrun: waiting for it to end' "$SERVER_LOG")" = 1 "the log says that the sync waits"
+    expect "$(repo_field otherrun status),$(repo_field behindrun status)" = indexing,queued "one is indexing meanwhile, the other queued"
+    expect "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$BASE_URL/api/health")" = 200 "the server answers"
+    rm "$RUN_GATE"
+    wait "$HOLDER_PID" || true
+    if wait_indexed otherrun "$BEFORE" && wait_indexed behindrun; then
+        pass "both are indexed once the other run ends"
+    else
+        fail "both are indexed once the other run ends"
+    fi
+    expect "$(search_hits otherrun otherrun_edit)" -ge 1 "a search finds the edit"
+else
+    fail "the repository of the other run is indexed"
 fi
 
 # ── Test AL: callers of a Java annotation (knot 1.30.0, knot#161, #70) ──
@@ -930,6 +1062,54 @@ else
     fail "the repository of the methods with one name is indexed"
 fi
 
+# ── Test BQ: a class that two modules declare (knot 1.40.0, knot#289, #132) ──
+echo -e "\n${CYAN}Test BQ: a call goes to the class of its own module, not to that of another with its name${NC}"
+BQ="$FIXTURE_DIR/modules"
+BQ_CALLS=""
+for MODULE in billing orders; do
+    BQ_SRC="$MODULE/src/main/java/com/qa/md"
+    mkdir -p "$BQ/$BQ_SRC"
+    printf '<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>com.qa</groupId>\n  <artifactId>%s</artifactId>\n  <version>1.0</version>\n</project>\n' \
+        "$MODULE" > "$BQ/$MODULE/pom.xml"
+    printf 'package com.qa.md;\n\npublic class Service {\n    public void save() { }\n}\n' > "$BQ/$BQ_SRC/Service.java"
+    printf 'package com.qa.md;\n\npublic class Page {\n    private Service service;\n\n    void %s() { service.save(); }\n}\n' \
+        "$MODULE" > "$BQ/$BQ_SRC/Page.java"
+    BQ_CALLS="$BQ_CALLS,$MODULE>$BQ_SRC/Service.java:4"
+done
+if [ "$(register_repo "$BQ")" = modules ] && wait_indexed modules; then
+    expect "$(calls_to modules save)" = "${BQ_CALLS#,}" "each Service has the caller of its module, and no other"
+    printf '// edited\n' >> "$BQ/orders/src/main/java/com/qa/md/Page.java"
+    sync_and_wait modules || fail "the sync of the caller in orders completes"
+    expect "$(calls_to modules save)" = "${BQ_CALLS#,}" "and still has it once the caller in orders is indexed alone"
+else
+    fail "the repository of two modules is indexed"
+fi
+
+# ── Test BR: a using in a namespace, and the parts of a partial class (knot 1.40.0, #132) ──
+echo -e "\n${CYAN}Test BR: a C# using is read from its namespace, and a subclass overrides what any part of a class inherits${NC}"
+BR="$FIXTURE_DIR/csparts"
+mkdir -p "$BR"
+for PART in One Two; do
+    printf 'namespace Qa.%s.Topology;\n\npublic class Builder { public void Make() { } }\n' "$PART" > "$BR/$PART.cs"
+done
+printf 'namespace Qa.Two.Setup\n{\n    using Topology;\n\n    public class Use\n    {\n        public void Apply(Builder builder) { builder.Make(); }\n    }\n}\n' > "$BR/Setup.cs"
+printf 'namespace Qa;\n\npublic class Basket\n{\n    public virtual void Add() { }\n}\n' > "$BR/Basket.cs"
+printf 'namespace Qa;\n\npublic partial class Cart\n{\n    public void Load() { }\n}\n' > "$BR/Cart.A.cs"
+printf 'namespace Qa;\n\npublic partial class Cart : Basket\n{\n}\n' > "$BR/Cart.B.cs"
+printf 'namespace Qa;\n\npublic class BigCart : Cart\n{\n    public override void Add() { }\n}\n' > "$BR/BigCart.cs"
+br_overrides() {
+    neo4j_query_rows "MATCH (a:Entity {repo_name: 'csparts'})-[:OVERRIDES]->(b) RETURN a.file_path + '>' + b.file_path"
+}
+if [ "$(register_repo "$BR")" = csparts ] && wait_indexed csparts; then
+    expect "$(calls_to csparts Make)" = "Apply>Two.cs:3" "the call goes to the Builder of the namespace that the using names"
+    expect "$(br_overrides)" = "BigCart.cs>Basket.cs" "the method of the subclass overrides that of the superclass"
+    printf '// edited\n' >> "$BR/BigCart.cs"
+    sync_and_wait csparts || fail "the sync of the subclass completes"
+    expect "$(br_overrides)" = "BigCart.cs>Basket.cs" "and still does once the subclass is indexed alone"
+else
+    fail "the C# repository is indexed"
+fi
+
 # ── Test BE: what a Python call is made on (knot 1.39.1, knot#262, knot#267 to knot#269, #120) ──
 echo -e "\n${CYAN}Test BE: Python decorators, context managers, Self and imports are bound to what they name${NC}"
 BE="$FIXTURE_DIR/pycalls"
@@ -1131,11 +1311,13 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - A clean sync of a library keeps its consumers' calls into it
   - Nested classes and member types bind through their own and imported classes
   - A repository deleted while its sync runs leaves nothing behind
+  - A repository registered again while its DELETE runs is indexed after it
   - A webhook push to the tag or branch the checkout does not track is ignored
   - A sync follows the registered name when the remote replaces a tag with a branch
   - A working tree's .git registered on a branch indexes that branch only
   - A working tree re-registered as its own .git, and back, keeps the index
   - A local mirror follows .knot* deletions, nested .gitignore files and type changes
+  - A sync waits for the run of another process in the mirror, and holds up no request
   - Callers of a Java annotation list the methods it is written on
   - Transitive deps chain reports depth/via on REST, nests in MCP, and keeps empty diagnostics
   - A renamed, inherited or commented dependency links a consumer to the right repository, or to none
@@ -1145,6 +1327,8 @@ index_suite_summary "Index Updates" <<'VALIDATED'
   - A call or a type is not bound to a homonym of another language or object
   - A call to an inherited JavaScript method goes to that of the parent
   - Methods of a file with the same name keep their callers when they change places
+  - A call goes to the class of its own module, not to that of another with its name
+  - A C# using is read from its namespace, and every part of a partial class counts
   - Python calls go to what a decorator, a with, a Self method or a local import names
   - One request clean-syncs the outdated repositories, libraries before their consumers
   - A run names the consumers it rebuilt before a library newly linked to them

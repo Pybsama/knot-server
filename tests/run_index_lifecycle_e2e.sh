@@ -30,10 +30,16 @@
 #      type, of each controller of a file, or of a type nested in another file,
 #      also once a push edits the controllers alone (knot 1.39.3, knot#279,
 #      knot#283, knot#284).
+#  BO. A constant in a Java route may be built from those of a third file, hold
+#      a regular expression with a <, or be declared by two modules, each with
+#      its own value, also once a push edits that third file alone (knot 1.39.4
+#      and 1.40.0, knot#286 to knot#288, knot#294, #132).
 #   H. A dependency removed from a consumer's Cargo.toml loses its
 #      DEPENDS_ON edge and its /deps entry on the next sync (knot#68).
 #   I. A cloned repository whose .knot/index_state.json is truncated syncs:
 #      the run indexes every file and writes the state again (knot#70).
+#  BP. A Markdown heading of 40 KB is indexed under a shortened name, with a
+#      warning that names its file (knot 1.40.0, knot#291, #132).
 #  BB. A cloned repository that commits .knot as a link to another repository's
 #      leaves that one's state as it is, and keeps a state of its own through
 #      its syncs. One that commits its own index_state.json still loses the
@@ -42,6 +48,9 @@
 #   J. A working tree registered by a path or file:// URL ending in '/' gets
 #      the directory's id and is indexed (#31), and the knot-server-index
 #      skill finds it registered (#119).
+#  BM. A file:// URL with percent escapes registers the directory they name, a
+#      working tree or a bare repository, under its id, and the skill finds it
+#      registered (#129).
 #   K. /graph/repos with the default direction labels a consumer 'dependent'
 #      and a library 'dependency' (#29).
 #   L. The class overview lifts a method call onto the class of the called
@@ -67,6 +76,9 @@
 #  BG. The token of a URL without a path is not in the repository's id, nor is
 #      that of a URL with three slashes in the API: no answer, log line or
 #      name in the workspace holds it (#122).
+#  BL. An id too long for the names of its files is rejected with 400, and the
+#      longest accepted is indexed. A job whose lock cannot be taken, though
+#      nobody holds it, ends in error, and a later sync indexes it (#127).
 #   R. KNOT_SERVER_QUEUE_CAPACITY, POLL_INTERVAL_SECS, BATCH_SIZE or
 #      INGEST_CONCURRENCY set to 0 stops the server at startup with an error
 #      naming the variable (#35), and so does BATCH_SIZE or INGEST_CONCURRENCY
@@ -86,7 +98,8 @@
 #      source: the source is mirrored once, without the workspace (#39), its
 #      file paths are repo-relative and explore finds them (#42), and a blank
 #      webhook secret left in its registry by an earlier version counts as
-#      none (#38).
+#      none (#38). The .gitignore of that source leaves out no file of another
+#      repository, registered or synced (#128).
 #   X. A third server, whose KNOT_WORKSPACE_DIR is reached through a symlink:
 #      file paths are repo-relative and explore finds them (#42).
 #   Z. A fourth server: a file nested 20,000 levels deep is skipped with a
@@ -390,6 +403,64 @@ else
 fi
 expect "$(endpoint_names "$RC_ID")" = "$RC_ROUTES" "and still has it once the controllers are indexed alone"
 
+# ── Test BO: constants of a third file, of two modules and with a < (knot 1.39.4 and 1.40.0, knot#286 to knot#288, knot#294, #132) ──
+echo -e "\n${CYAN}Test BO: a constant in a Java route may come from a third file, from its own module or hold a <${NC}"
+RM="$FIXTURE_DIR/routemodules-src"
+RM_WEB="$RM/web/src/main/java/com/qa/rm"
+mkdir -p "$RM_WEB"
+for MODULE in billing orders; do
+    mkdir -p "$RM/$MODULE/src/main/java/com/qa/rm"
+    printf 'package com.qa.rm;\n\npublic final class Api {\n    public static final String ITEMS = "/%s/items";\n}\n' "$MODULE" \
+        > "$RM/$MODULE/src/main/java/com/qa/rm/Api.java"
+    printf 'package com.qa.rm;\n\n@RestController\npublic class ItemController {\n    @GetMapping(Api.ITEMS)\n    public String items() { return ""; }\n}\n' \
+        > "$RM/$MODULE/src/main/java/com/qa/rm/ItemController.java"
+done
+base_path() {
+    printf 'package com.qa.rm;\n\npublic final class Base {\n    public static final String API = "/%s";\n}\n' "$1" > "$RM_WEB/Base.java"
+}
+base_path v1
+# The } in Canary.A would end the variable of PICKED.
+printf 'package com.qa.rm;\n\npublic final class Canary {\n    public static final String A = "}/leak";\n}\n' > "$RM_WEB/Canary.java"
+cat > "$RM_WEB/Paths.java" <<'JAVA'
+package com.qa.rm;
+
+public final class Paths {
+    public static final String USERS = Base.API + "/users";
+    public static final String FILE = "/files/{path: (?<=/).*}";
+    public static final String PICKED = "/picked/{sel: [<Canary.A>]+}/of";
+}
+JAVA
+cat > "$RM_WEB/WebController.java" <<'JAVA'
+package com.qa.rm;
+
+@RestController
+public class WebController {
+    @GetMapping(Paths.USERS)
+    public String users() { return ""; }
+
+    @GetMapping(Paths.FILE)
+    public String file() { return ""; }
+
+    @GetMapping(Paths.PICKED)
+    public String picked() { return ""; }
+}
+JAVA
+make_bare routemodules
+
+RM_ID=$(register_repo "$FIXTURE_DIR/routemodules.git")
+echo "  registered as '$RM_ID'"
+wait_indexed "$RM_ID" || exit 1
+RM_ROUTES="GET /billing/items,GET /files/{path},GET /orders/items,GET /picked/{sel}/of"
+expect "$(endpoint_names "$RM_ID")" = "$RM_ROUTES,GET /v1/users" "each route has the value of its constant"
+base_path v2
+push_change routemodules "edit the third file only"
+if sync_and_wait "$RM_ID"; then
+    pass "sync of the third file completed"
+else
+    fail "sync of the third file completed"
+fi
+expect "$(endpoint_names "$RM_ID")" = "$RM_ROUTES,GET /v2/users" "the route follows a push editing only Base.java"
+
 # ── Test H: a dependency removed from a manifest (knot#68) ──
 echo -e "\n${CYAN}Test H: a dependency removed from Cargo.toml loses its DEPENDS_ON edge${NC}"
 # cargo_fixture <name> [dependency]: a crate at $FIXTURE_DIR/<name>-src.
@@ -456,6 +527,22 @@ if jq -e '.file_hashes' "$CS_STATE" >/dev/null 2>&1; then
 else
     fail "index_state.json written again"
 fi
+
+# ── Test BP: a name of more than 8 KB (knot 1.40.0, knot#291, #132) ──
+echo -e "\n${CYAN}Test BP: a paragraph written as a Markdown heading is indexed under a shortened name${NC}"
+make_tree "$FIXTURE_DIR/longheading" longheading_fixture
+printf '# %s\n\nText.\n' "$(printf '%40000s' '' | tr ' ' a)" > "$FIXTURE_DIR/longheading/essay.md"
+LH_ID=$(register_repo "$FIXTURE_DIR/longheading")
+echo "  registered as '$LH_ID'"
+if wait_indexed "$LH_ID"; then
+    pass "the repository is indexed"
+else
+    fail "the repository is indexed"
+fi
+expect "$(neo4j_query_value "MATCH (e:Entity {repo_name: '$LH_ID', file_path: 'essay.md'})
+    WHERE e.name STARTS WITH 'aaaa' AND size(e.name) < 40000 RETURN count(e)")" = 1 "the heading is in Neo4j under a shorter name"
+expect "$(neo4j_entity_count "$LH_ID" longheading_fixture)" = 1 "and so is the function of the other file"
+expect "$(grep -c 'essay.md:1: name too long to index, shortened' "$SERVER_LOG")" -ge 1 "a warning names the file and its line"
 
 # ── Test BB: a .knot of the repository's own (#105) ──
 echo -e "\n${CYAN}Test BB: a .knot the repository commits is not where its jobs keep their state${NC}"
@@ -530,6 +617,25 @@ for URL in "$FIXTURE_DIR/worktree/" "file://$FIXTURE_DIR/worktree/"; do
     expect "$(skill_lookup "$FIXTURE_DIR/worktree")" = "$WT_ID indexed" "the knot-server-index skill finds it registered"
 done
 expect "$(neo4j_entity_count "$WT_ID" "$WT_EDIT")" -ge 1 "the working tree's entities are back"
+
+# ── Test BM: a file:// URL with percent escapes (#129) ──
+echo -e "\n${CYAN}Test BM: a file:// URL with percent escapes registers the directory they name${NC}"
+make_tree "$FIXTURE_DIR/my tree" escaped_fixture
+git clone -q --bare "$FIXTURE_DIR/my tree" "$FIXTURE_DIR/my bare.git"
+printf '\n\ndef escaped_edit():\n    return 2\n' >> "$FIXTURE_DIR/my tree/a.py"
+for CASE in "my-tree|my%20tree" "my-bare|my%20bare%2Egit"; do
+    BM_ID=${CASE%%|*}
+    URL="file://$FIXTURE_DIR/${CASE#*|}"
+    REGISTERED=$(register_url "$URL")
+    expect "$REGISTERED" = "202 $BM_ID" "registering $URL gives the id '$BM_ID'"
+    if [ "$REGISTERED" = "202 $BM_ID" ] && wait_indexed "$BM_ID"; then
+        expect "$(neo4j_entity_count "$BM_ID" escaped_fixture)" = 1 "'$BM_ID' is indexed"
+    else
+        fail "'$BM_ID' is indexed"
+    fi
+done
+expect "$(neo4j_entity_count my-tree escaped_edit)" = 1 "the uncommitted edit of the working tree too"
+expect "$(skill_lookup "$FIXTURE_DIR/my tree")" = "my-tree indexed" "the knot-server-index skill finds it registered"
 
 # ── Test K: the default repository graph labels each neighbour (#29) ──
 echo -e "\n${CYAN}Test K: /graph/repos with the default direction labels dependents and dependencies${NC}"
@@ -797,6 +903,46 @@ done
 expect "$(bg_shown < "$SERVER_LOG")" = threeslashes "the server log names the repository and shows no token"
 expect "$(find "$WORKSPACE_DIR" | bg_shown)" = threeslashes "no name in the workspace holds the token"
 
+# ── Test BL: an id too long for the names of its files, and a lock that cannot be taken (#127) ──
+echo -e "\n${CYAN}Test BL: an id too long for its files is rejected, and a job that cannot take its lock ends in error${NC}"
+# long_id <bytes>
+long_id() {
+    printf "%${1}s" '' | tr ' ' l
+}
+for BYTES in 246 251; do
+    REGISTERED=$(register_url "http://127.0.0.1:9/$(long_id "$BYTES").git")
+    case "$REGISTERED" in
+        "400 "*"it has $BYTES bytes, and may have 245"*) pass "an id of $BYTES bytes answers 400 with the longest one accepted" ;;
+        *) fail "an id of $BYTES bytes answers 400 with the longest one accepted (got: $REGISTERED)" ;;
+    esac
+done
+LONGEST=$(long_id 245)
+make_tree "$FIXTURE_DIR/$LONGEST" longest_fixture
+if [ "$(register_url "$FIXTURE_DIR/$LONGEST")" = "202 $LONGEST" ] && wait_indexed "$LONGEST"; then
+    pass "a repository with an id of 245 bytes is indexed"
+else
+    fail "a repository with an id of 245 bytes is indexed"
+fi
+make_tree "$FIXTURE_DIR/nolock" nolock_fixture
+NO_LOCK="$WORKSPACE_DIR/.locks/nolock.lock"
+mkdir "$NO_LOCK" # a directory cannot be opened as the lock file
+expect "$(register_url "$FIXTURE_DIR/nolock")" = "202 nolock" "a repository whose lock cannot be taken is registered"
+if wait_status nolock error; then
+    pass "its job ends in error"
+else
+    fail "its job ends in error (got: $(repo_field nolock status))"
+fi
+case "$(repo_field nolock last_error)" in
+    "cannot lock $NO_LOCK: "*) pass "its last_error names the lock file" ;;
+    *) fail "its last_error names the lock file (got: $(repo_field nolock last_error))" ;;
+esac
+rmdir "$NO_LOCK"
+if sync_and_wait nolock; then
+    pass "a sync indexes it once the lock can be taken"
+else
+    fail "a sync indexes it once the lock can be taken"
+fi
+
 # ── Test R: a count or period of 0 (#35), or over knot's maximum (knot#139, knot#145) ──
 echo -e "\n${CYAN}Test R: a queue, batch, concurrency, Rayon pool or poll interval of 0, or a batch, concurrency or Rayon pool over knot's maximum, stops the server at startup${NC}"
 for VAR in KNOT_SERVER_QUEUE_CAPACITY KNOT_SERVER_POLL_INTERVAL_SECS KNOT_SERVER_BATCH_SIZE \
@@ -944,7 +1090,7 @@ else
     fail "the repository for the held lock is indexed (got: $REGISTERED)"
 fi
 
-# ── Test W: a relative workspace inside a local source (#39, #42, #38) ──
+# ── Test W: a relative workspace inside a local source (#39, #42, #38, #128) ──
 echo -e "\n${CYAN}Test W: a server whose relative workspace lies inside a local source${NC}"
 HOLDER="$FIXTURE_DIR/holder"
 make_tree "$HOLDER" holder_fixture
@@ -975,6 +1121,20 @@ if start_side_server $((SERVER_PORT + 2)) "$HOLDER" ws "$SUITE_DIR/side-holder.l
         = true "#42: the registry stores an absolute local_path"
     expect "$(stored_file_path holder holder_fixture)" = a.py "#42: the stored file path is repo-relative"
     expect "$(explored holder a.py holder_fixture)" -ge 1 "#42: explore of a.py lists the function"
+    # What the repository holding the workspace ignores is its own affair.
+    printf 'lib/\n' > "$HOLDER/.gitignore"
+    make_tree "$FIXTURE_DIR/guest" guest_fixture
+    mkdir "$FIXTURE_DIR/guest/lib"
+    printf 'def guest_lib():\n    return 1\n' > "$FIXTURE_DIR/guest/lib/util.py"
+    if [ "$(register_repo "$FIXTURE_DIR/guest")" = guest ] && wait_indexed guest; then
+        expect "$(neo4j_entity_count guest guest_lib)" = 1 \
+            "#128: the .gitignore of the repository that holds the workspace leaves out no file of another"
+        printf '\n\ndef guest_edit():\n    return 2\n' >> "$FIXTURE_DIR/guest/lib/util.py"
+        sync_and_wait guest || fail "#128: a sync of it completes"
+        expect "$(neo4j_entity_count guest guest_edit)" = 1 "#128: nor in a sync"
+    else
+        fail "#128: a repository in the workspace inside another one is indexed"
+    fi
     expect "$(curl -sf "$BASE_URL/api/repos/blankhook" | jq '.has_webhook_secret')" = false \
         "#38: a blank stored secret counts as none"
     printf '{"ref":"refs/heads/main"}' > "$FIXTURE_DIR/push-small.json"
@@ -1052,10 +1212,13 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - Java static-import and Kotlin route constants follow a push
   - A Java route has its path next to a comment, with a $ or from a Kotlin constant
   - A constant in a Java route is that of the type naming it, nested in another file too
+  - It may be built from those of a third file, declared by two modules or hold a <
   - A dependency removed from a manifest leaves DEPENDS_ON and /deps
   - A cloned repository with a corrupt index state re-indexes in full
+  - A heading of 40 KB is indexed under a shortened name
   - A .knot a repository commits, a link or a state, is not that of its jobs
   - A path or file:// URL ending in '/' registers under the directory's id
+  - A file:// URL with percent escapes registers the directory they name
   - /graph/repos with the default direction labels dependents and dependencies
   - The class overview lifts a method call onto the callee's own class
   - Gitignored and symlinked files feed no route, client call or entity
@@ -1064,6 +1227,7 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - The version nested in a PackageReference is not that of the project, and a VersionOverride is that of the package
   - A URL ending in '/.' or '/..' is rejected and deletes nothing
   - The token of a URL is in no id, answer, log line or name in the workspace
+  - An id too long for its files is rejected, and a lock that cannot be taken fails the job
   - A queue, batch, concurrency, Rayon pool or poll interval of 0, or over knot's maximum, stops the server at startup
   - A local source at or inside <workspace>/<id> is rejected and kept
   - A blank or padded webhook secret is rejected, and a blank one stored earlier counts as none
@@ -1071,6 +1235,7 @@ index_suite_summary "Index Lifecycle" <<'VALIDATED'
   - A signed 3 MiB push syncs; one over 25 MiB answers 413
   - A sync meeting a held repository lock runs once it is released
   - A source that holds the workspace is mirrored once, without it
+  - The .gitignore of a repository that holds the workspace applies to no other
   - A relative or symlinked workspace stores repo-relative file paths
   - A file nested 20,000 levels deep is skipped and the server stays up
 VALIDATED
