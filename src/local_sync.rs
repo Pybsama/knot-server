@@ -1985,6 +1985,36 @@ mod tests {
     }
 
     #[test]
+    fn test_sync_gitignore_directory_negation_does_not_unignore_files() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let source = src.path().to_str().unwrap();
+        let mirror = dst.path().to_str().unwrap();
+        fs::create_dir_all(src.path().join("tools/local")).unwrap();
+        fs::write(
+            src.path().join("tools/.gitignore"),
+            "!local/\n!local/keep.gen.py\n",
+        )
+        .unwrap();
+        fs::write(src.path().join("tools/local/a.gen.py"), "a = 1\n").unwrap();
+        fs::write(src.path().join("tools/local/keep.gen.py"), "b = 2\n").unwrap();
+        sync_local_working_tree(source, mirror).unwrap();
+        assert!(dst.path().join("tools/local/a.gen.py").exists());
+
+        // Re-include the directory, but only the explicitly named generated file.
+        fs::write(src.path().join(".gitignore"), "local/\n*.gen.py\n").unwrap();
+        fs::write(src.path().join("tools/local/new.gen.py"), "c = 3\n").unwrap();
+        sync_local_working_tree(source, mirror).unwrap();
+        assert!(!dst.path().join("tools/local/a.gen.py").exists());
+        assert!(!dst.path().join("tools/local/new.gen.py").exists());
+        assert!(dst.path().join("tools/local/keep.gen.py").exists());
+
+        let before = source_fingerprint(source, mirror).unwrap();
+        fs::write(src.path().join("tools/local/a.gen.py"), "a = 4\n").unwrap();
+        assert_eq!(source_fingerprint(source, mirror).unwrap(), before);
+    }
+
+    #[test]
     fn test_sync_gitignore_wildcard_pattern() {
         let src = TempDir::new().unwrap();
         let dst = TempDir::new().unwrap();
