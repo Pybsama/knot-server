@@ -4,6 +4,7 @@ mod state;
 pub(crate) use plan::{GitAction, decide_job_plan, should_wipe_on_failure};
 pub(crate) use state::{StateSource, indexed_extensions, load_index_state_with_recovery};
 
+use anyhow::Context as _;
 use knot::pipeline::progress::ProgressTracker;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use tracing::Instrument;
 
 use crate::cleanup::CleanupScope;
 use crate::jobs::JobSender;
-use crate::locking::{FileLock, acquire_file_lock_with_retry, repo_lock_path};
+use crate::locking::{FileLock, repo_lock_path, try_file_lock_with_retry};
 use crate::models::{IndexJob, RepoEntry, TrackedRun};
 use crate::registry::{CompletedJob, VectorsSeen};
 
@@ -106,7 +107,7 @@ pub(crate) fn requeue_when_unlocked(job_tx: JobSender, job: IndexJob, lock_path:
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(LOCK_POLL_INTERVAL).await;
-            if !crate::locking::is_lock_held(&lock_path) {
+            if !crate::locking::is_lock_contended(&lock_path) {
                 break;
             }
         }
@@ -262,41 +263,42 @@ fn wipe_after_failure(repo_id: &str, current: Option<&RepoEntry>) -> bool {
     wipe
 }
 
-/// Attempt to acquire the file lock for a repository. If the lock is held by
-/// another process, reverts the registry status to `Queued`, enqueues the job
+/// Attempt to acquire the file lock for a repository. If another job or a
+/// DELETE holds it, reverts the registry status to `Queued`, enqueues the job
 /// again once the lock is released, and returns `None` so the caller can exit
 /// gracefully without failing the job. A claim that cannot be reverted is left
-/// to the stuck-repository check.
+/// to the stuck-repository check. Any other error fails the job: nothing says
+/// that waiting would mend it (issue #127).
 async fn acquire_lock_or_requeue(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
     job: &IndexJob,
     lock_path: &Path,
-) -> Option<FileLock> {
-    match acquire_file_lock_with_retry(lock_path).await {
-        Ok(lock) => {
-            tracing::info!("Worker: acquired file lock for '{}'", repo.id);
-            Some(lock)
-        }
-        Err(_) => {
-            let reverted = state.registry.lock().is_ok_and(|mut registry| {
-                matches!(registry.revert_claim(&repo.id, job.kind()), Ok(true))
-            });
-            if reverted {
-                requeue_when_unlocked(state.job_tx.clone(), job.clone(), lock_path.to_path_buf());
-            }
-            tracing::warn!(
-                "Lock for repo '{}' is held by another node or process: {}",
-                repo.id,
-                if reverted {
-                    "status claim reverted to Queued, the job runs once the lock is released"
-                } else {
-                    "the status claim could not be reverted"
-                }
-            );
-            None
-        }
+) -> anyhow::Result<Option<FileLock>> {
+    let lock = try_file_lock_with_retry(lock_path)
+        .await
+        .with_context(|| format!("cannot lock {}", lock_path.display()))?;
+    if lock.is_some() {
+        tracing::info!("Worker: acquired file lock for '{}'", repo.id);
+        return Ok(lock);
     }
+    let reverted = state
+        .registry
+        .lock()
+        .is_ok_and(|mut registry| matches!(registry.revert_claim(&repo.id, job.kind()), Ok(true)));
+    if reverted {
+        requeue_when_unlocked(state.job_tx.clone(), job.clone(), lock_path.to_path_buf());
+    }
+    tracing::warn!(
+        "Lock for repo '{}' is held by another job or a DELETE, on this node or another: {}",
+        repo.id,
+        if reverted {
+            "status claim reverted to Queued, the job runs once the lock is released"
+        } else {
+            "the status claim could not be reverted"
+        }
+    );
+    Ok(None)
 }
 
 /// Refuse to wipe a repository whose source cannot be fetched: the job fails
@@ -464,7 +466,6 @@ fn forget_full_rebuild(
     state: &Arc<crate::models::AppState>,
     repo: &RepoEntry,
 ) -> anyhow::Result<()> {
-    use anyhow::Context as _;
     state
         .registry
         .lock()
@@ -880,7 +881,7 @@ async fn process_repository(
 
     // 1. Acquire exclusive file lock
     let lock_path = repo_lock_path(Path::new(&state.workspace_dir), &repo.id);
-    let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await else {
+    let Some(_lock) = acquire_lock_or_requeue(state, repo, job, &lock_path).await? else {
         return Ok(());
     };
     // A repository deleted before the lock was taken is not fetched at all.
@@ -2452,6 +2453,35 @@ mod tests {
             Some(IndexJob::Pull { .. })
         ));
         assert_eq!(registry_entry(&state, "alpha").pending_job, None);
+    }
+
+    /// Issue #127: a lock that cannot be taken, and is not held, fails the job
+    /// with the reason. A job that waited for it meanwhile runs, and so fails.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_lock_that_cannot_be_taken_fails_the_job() {
+        let dir = TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        let (state, mut job_rx) = create_test_state_with_rx(&workspace).await;
+        let repo = make_test_repo("alpha", &workspace.join("alpha"), RepoStatus::Cloning);
+        let added = state.registry.lock().unwrap().add_or_replace(repo.clone());
+        added.unwrap();
+        let lock_path = repo_lock_path(&workspace, "alpha");
+        std::fs::create_dir_all(&lock_path).unwrap();
+
+        let error = process_repository(&repo, &state, &clone_job("alpha"))
+            .await
+            .unwrap_err();
+        handle_job_failure(&state, &repo, format!("{error:#}")).await;
+
+        let failed = registry_entry(&state, "alpha");
+        assert_eq!(failed.status, RepoStatus::Error);
+        let reason = failed.last_error.unwrap();
+        assert!(reason.starts_with("cannot lock "), "{reason}");
+        assert!(job_rx.try_recv().is_err(), "nothing to wait for");
+
+        requeue_when_unlocked(state.job_tx.clone(), clone_job("alpha"), lock_path);
+        let job = tokio::time::timeout(std::time::Duration::from_secs(5), job_rx.recv()).await;
+        assert!(matches!(job, Ok(Some(IndexJob::Clone { .. }))));
     }
 
     /// A checkout of `bare_url` at `<workspace>/<id>`, indexed before, with a

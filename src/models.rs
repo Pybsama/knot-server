@@ -459,6 +459,24 @@ pub fn validate_repo_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest name of a file on the usual file systems, in bytes.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Checks that the workspace can name its files after `id`, and says why not
+/// otherwise (issue #127). Asked at a registration only: a repository that an
+/// earlier version registered can still be synced or deleted.
+pub fn check_repo_id_length(id: &str) -> Result<(), String> {
+    let longest_name = crate::progress_store::temp_name(id).len();
+    if longest_name <= MAX_FILE_NAME_BYTES {
+        return Ok(());
+    }
+    Err(format!(
+        "the repository ID is too long: it has {} bytes, and may have {}",
+        id.len(),
+        id.len() + MAX_FILE_NAME_BYTES - longest_name
+    ))
+}
+
 /// `id` in lower case, as a case-insensitive file system (macOS, Windows)
 /// may compare it with an ASCII name: the only other letters whose case
 /// folding, upper case or canonical form is ASCII are folded too, so that
@@ -747,6 +765,28 @@ mod tests {
             "fa\u{FB06}embed_cache",
         ] {
             assert!(validate_repo_id(id).is_err(), "{id:?}");
+        }
+    }
+
+    /// Issue #127: the longest id accepted names every file the workspace
+    /// derives from it, and one byte more does not.
+    #[test]
+    fn test_check_repo_id_length_leaves_room_for_the_names_of_the_workspace() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for longest in ["a".repeat(245), format!("{}b", "ñ".repeat(122))] {
+            assert_eq!(check_repo_id_length(&longest), Ok(()));
+            std::fs::create_dir(dir.path().join(&longest)).unwrap();
+            let lock_path = crate::locking::repo_lock_path(dir.path(), &longest);
+            assert!(crate::locking::acquire_file_lock(&lock_path).is_ok());
+            let progress = crate::progress_store::PersistedProgress::from_tracker(
+                &longest,
+                RepoStatus::Indexing,
+                &ProgressTracker::default().snapshot(),
+            );
+            crate::progress_store::write_snapshot(dir.path(), &progress).unwrap();
+
+            let reason = check_repo_id_length(&format!("{longest}c")).unwrap_err();
+            assert!(reason.contains("246 bytes, and may have 245"), "{reason}");
         }
     }
 

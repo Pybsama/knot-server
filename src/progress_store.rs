@@ -102,13 +102,19 @@ pub fn snapshot_path(workspace: &Path, repo_id: &str) -> PathBuf {
     progress_dir(workspace).join(format!("{repo_id}.json"))
 }
 
+/// The file a snapshot is written to before it is renamed. It is the longest
+/// name the workspace derives from a repository id.
+pub fn temp_name(repo_id: &str) -> String {
+    format!(".{repo_id}.json.tmp")
+}
+
 /// Persist a snapshot atomically (temp file + rename) so a concurrent
 /// reader never observes a half-written file.
 pub fn write_snapshot(workspace: &Path, p: &PersistedProgress) -> anyhow::Result<()> {
     let dir = progress_dir(workspace);
     fs::create_dir_all(&dir)?;
     let path = snapshot_path(workspace, &p.repo_id);
-    let temp_path = dir.join(format!(".{}.json.tmp", p.repo_id));
+    let temp_path = dir.join(temp_name(&p.repo_id));
     let json = serde_json::to_string_pretty(p)?;
     crate::fs_utils::write_file_atomically_with_temp(&path, &temp_path, &json)?;
     Ok(())

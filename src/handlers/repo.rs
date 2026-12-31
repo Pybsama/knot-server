@@ -61,7 +61,7 @@ pub async fn get_repo_handler(
     request_body = RegisterRepoRequest,
     responses(
         (status = 202, description = "Repository registered (or re-registered) and clone job enqueued", body = RegisterRepoResponse),
-        (status = 400, description = "A body that is not the JSON of a registration, or is not sent as `application/json`, an empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty, or starts or ends with whitespace", body = ErrorResponse),
+        (status = 400, description = "A body that is not the JSON of a registration, or is not sent as `application/json`, an empty URL, a local path that does not exist, an `auth_type` that contradicts the URL scheme, a URL whose derived id cannot name a directory of its own in the workspace (`.`, `..`, a trailing `.`, more than 245 bytes, or one of the server's own workspace entries), or a local source that is the workspace, or is or lies inside the repository's directory in it (`<workspace>/<id>`, which jobs wipe), or a `webhook_secret` that is empty, or starts or ends with whitespace", body = ErrorResponse),
         (status = 429, description = "Indexing queue is full", body = ErrorResponse),
     ),
     description = "Register a new Git repository, or re-register an existing one. The endpoint is idempotent: if a repository with the same derived id already exists, it is re-registered and a fresh Clone job is enqueued. The destructive cleanup (wiping the Neo4j/Qdrant data and the local directory) is performed by the indexing worker under its file lock — not by this endpoint — so a re-registration never races with in-flight indexing. Before wiping, the worker checks that the source is reachable (`git ls-remote` for a remote URL); if it is not, the job fails and a previously indexed repository keeps its index. A local path that does not exist is rejected with 400. `auth_type` is inferred from the URL when omitted (`https` for `https://`/`http://`, `ssh` otherwise); an explicit `auth_type` that contradicts the URL (`ssh` with an `https://`/`http://` URL, `https` with `git@host:path`/`ssh://`) is rejected with 400 (local paths and `file://` skip the check). A re-registration while a job runs does not interrupt it: the new Clone runs once that job ends. A re-registration that only swaps a local working tree for its own `.git`, or back, keeps the index: its Clone replaces the checkout and indexes only the files whose content differs, provided the repository was indexed, no clean sync is pending and its saved index state loads. Until that Clone succeeds, registering the same URL again keeps the index too. The response message indicates whether the call was a fresh registration or a re-registration."
@@ -229,9 +229,12 @@ fn validate_register_request(
     let id = body.generate_id();
     tracing::Span::current().record("repo_id", id.as_str());
     let local_path = crate::models::repo_local_path(workspace_dir, &id);
-    if let Err(reason) = crate::models::validate_repo_id(&id).and_then(|()| {
-        crate::models::check_source_outside(&body.url, std::path::Path::new(&local_path))
-    }) {
+    if let Err(reason) = crate::models::validate_repo_id(&id)
+        .and_then(|()| crate::models::check_repo_id_length(&id))
+        .and_then(|()| {
+            crate::models::check_source_outside(&body.url, std::path::Path::new(&local_path))
+        })
+    {
         return Err(HandlerError::from(error_response(
             StatusCode::BAD_REQUEST,
             // Not the URL itself: it may carry credentials.
@@ -895,6 +898,12 @@ mod tests {
             let error = json["error"].as_str().unwrap();
             assert!(error.contains(&format!("ID '{id}'")), "{error}");
         }
+        // Issue #127: one too long for the names of its files.
+        let long = request(&format!("https://host/o/{}.git", "a".repeat(246)), None);
+        let response = register_repo_handler(State(state.clone()), JsonBody(long)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = json_body(response).await["error"].to_string();
+        assert!(error.contains("ID is too long"), "{error}");
         assert!(job_rx.try_recv().is_err(), "no job may be enqueued");
         assert!(state.registry.lock().unwrap().list().is_empty());
     }

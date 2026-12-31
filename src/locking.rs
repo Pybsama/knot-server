@@ -126,20 +126,18 @@ fn is_contended(e: &std::io::Error) -> bool {
 const LOCK_ATTEMPTS: u32 = 5;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// [`acquire_file_lock`] with a short retry. [`is_lock_held`] takes the lock
+/// [`try_file_lock`] with a short retry. [`is_lock_held`] takes the lock
 /// for a few microseconds to probe it, so a worker that tried exactly then
 /// would otherwise mistake the probe for another node indexing the repository.
-pub async fn acquire_file_lock_with_retry(lock_path: &Path) -> anyhow::Result<FileLock> {
+pub async fn try_file_lock_with_retry(lock_path: &Path) -> anyhow::Result<Option<FileLock>> {
     let mut attempt = 1;
     loop {
-        match acquire_file_lock(lock_path) {
-            Ok(lock) => return Ok(lock),
-            Err(e) if attempt >= LOCK_ATTEMPTS => return Err(e),
-            Err(_) => {
-                attempt += 1;
-                tokio::time::sleep(LOCK_RETRY_DELAY).await;
-            }
+        let lock = try_file_lock(lock_path);
+        if attempt >= LOCK_ATTEMPTS || matches!(lock, Ok(Some(_))) {
+            return lock;
         }
+        attempt += 1;
+        tokio::time::sleep(LOCK_RETRY_DELAY).await;
     }
 }
 
@@ -170,8 +168,15 @@ pub fn is_lock_held(lock_path: &Path) -> bool {
     }
 }
 
+/// Whether it is worth waiting for another holder to release the lock. One
+/// that cannot be probed may never be free: the job that takes it fails, and
+/// says why (issue #127).
+pub fn is_lock_contended(lock_path: &Path) -> bool {
+    matches!(probe_lock(lock_path), Ok(true))
+}
+
 /// The lock files whose last probe failed, so that a failure is logged when
-/// it starts: a job waiting for a lock probes it every second.
+/// it starts and not on every pass of the scheduler.
 static FAILING_PROBES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
 /// [`is_lock_held`], or why the lock could not be probed. The file is opened
@@ -318,7 +323,7 @@ mod tests {
         assert!(!is_lock_held(&lock_path), "a missing file is never held");
 
         let held = acquire_file_lock(&lock_path).unwrap();
-        assert!(is_lock_held(&lock_path));
+        assert!(is_lock_held(&lock_path) && is_lock_contended(&lock_path));
         drop(held);
         assert!(!is_lock_held(&lock_path), "the file outlives the lock");
         assert!(
@@ -352,6 +357,7 @@ mod tests {
         let not_a_dir = dir.path().join("file");
         fs::write(&not_a_dir, "").unwrap();
         assert!(is_lock_held(&not_a_dir.join("alpha.lock")));
+        assert!(!is_lock_contended(&not_a_dir.join("alpha.lock")));
     }
 
     /// The probe leaves the lock file's age alone: `recover_stale_lock` tells
@@ -379,16 +385,27 @@ mod tests {
             drop(held);
         });
 
-        assert!(acquire_file_lock_with_retry(&lock_path).await.is_ok());
+        assert!(matches!(
+            try_file_lock_with_retry(&lock_path).await,
+            Ok(Some(_))
+        ));
         release.await.unwrap();
     }
 
+    /// Issue #127: a lock that another holder has is told from one that
+    /// cannot be taken at all.
     #[tokio::test]
     async fn test_acquire_with_retry_reports_a_lasting_holder() {
         let dir = TempDir::new().unwrap();
         let lock_path = dir.path().join("alpha.lock");
         let _held = acquire_file_lock(&lock_path).unwrap();
-        assert!(acquire_file_lock_with_retry(&lock_path).await.is_err());
+        assert!(matches!(
+            try_file_lock_with_retry(&lock_path).await,
+            Ok(None)
+        ));
+        let not_a_file = dir.path().join("beta.lock");
+        fs::create_dir(&not_a_file).unwrap();
+        assert!(try_file_lock_with_retry(&not_a_file).await.is_err());
     }
 
     #[test]
